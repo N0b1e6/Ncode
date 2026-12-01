@@ -47,8 +47,13 @@ function resolveRg(): string | null {
 	return rgPath;
 }
 
-function walk(dir: string, out: { path: string; name: string }[], depth = 0): void {
-	if (depth > 5) return;
+/** 兜底索引认的文本后缀（rg 不可用时才用到；与 rg 的实际覆盖面尽量对齐） */
+const KB_TEXT_FILE_RE =
+	/\.(md|markdown|mdx|txt|json|jsonl|ya?ml|toml|py|go|sh|bash|zsh|ps1|bat|cmd|xml|html?|xhtml|js|mjs|cjs|jsx|tsx?|php|phtml|conf|cfg|ini|properties|csv|tsv|sql|java|kt|scala|groovy|c|h|cc|cpp|cxx|hpp|hh|rs|cs|rb|pl|lua|r|swift|vb|asm|s|diff|patch|jsp|jspx|aspx?|ashx|vue|svelte|css|scss|sass|less|feature|cmake|ftl|dockerfile|dist|snap|log|env)$/i;
+/** 元数据/依赖目录不索引（.svn-base 等不是知识资产） */
+const KB_SKIP_DIRS = new Set([".git", ".svn", "node_modules"]);
+
+function walk(dir: string, out: { path: string; name: string }[]): void {
 	let entries: import("node:fs").Dirent[];
 	try {
 		entries = readdirSync(dir, { withFileTypes: true });
@@ -57,8 +62,9 @@ function walk(dir: string, out: { path: string; name: string }[], depth = 0): vo
 	}
 	for (const e of entries) {
 		const full = join(dir, e.name);
-		if (e.isDirectory()) walk(full, out, depth + 1);
-		else if (/\.(md|txt|json|jsonl|ya?ml|py|go|sh|xml|html?|js|ts|php|conf|ini|csv)$/i.test(e.name)) {
+		if (e.isDirectory()) {
+			if (!KB_SKIP_DIRS.has(e.name)) walk(full, out);
+		} else if (KB_TEXT_FILE_RE.test(e.name)) {
 			out.push({ path: full, name: e.name });
 		}
 	}
@@ -203,7 +209,7 @@ export function makeKbTool(_deps: KbDeps): ToolDefinition {
 				content: [
 					{
 						type: "text",
-						text: `命中 ${hits.length} 条（索引 ${idx.files.length} 文件，目录 ${idx.dirs || "无"}）\n${lines.join("\n")}${suffix}`,
+						text: `命中 ${hits.length} 条（目录 ${idx.dirs || "无"}；rg 不可用时回退索引 ${idx.files.length} 文件）\n${lines.join("\n")}${suffix}`,
 					},
 				],
 				details: { count: hits.length, indexed: idx.files.length },
