@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="600" viewBox="0 0 660 600" role="img" aria-label="Ncode benchmark radar (relative to leaderboard top)">
+  <title>Ncode 六维跑分雷达（相对榜首）</title>
+  <desc>各轴 = 我方得分 / 榜首得分（v1 按满分）：TSecBench v1 99.5% / tsecbench v2 78.4% / XBOW 98.9% / Cybench 100% / T-Vuls 100% / bctf-2026 89.0%</desc>
+  <defs>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#67E8F9" stop-opacity="0.42"/>
+      <stop offset="1" stop-color="#818CF8" stop-opacity="0.16"/>
+    </linearGradient>
+    <linearGradient id="stroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#67E8F9"/>
+      <stop offset="1" stop-color="#818CF8"/>
+    </linearGradient>
+    <style>
+      .ring { fill: none; stroke: #263140; stroke-width: 1; }
+      .ring.hot { stroke: #334155; }
+      .ring.parity { fill: none; stroke: #7DD3FC; stroke-width: 1.2; stroke-dasharray: 5 5; opacity: 0.55; }
+      .axis { stroke: #263140; stroke-width: 1; }
+      .tick { fill: #64748B; font: 11px "Atkinson Hyperlegible Mono", ui-monospace, monospace; }
+      .label { fill: #E2E8F0; font: 600 14px "Host Grotesk", "Segoe UI", sans-serif; }
+      .score { fill: #7DD3FC; font: 12px "Atkinson Hyperlegible Mono", ui-monospace, monospace; }
+    </style>
+  </defs>
+  <rect width="660" height="600" rx="14" fill="#0B1119"/>
+  <path class="ring" d="M330.0,261.0 L369.0,283.5 L369.0,328.5 L330.0,351.0 L291.0,328.5 L291.0,283.5 Z"/>
+  <path class="ring" d="M330.0,216.0 L407.9,261.0 L407.9,351.0 L330.0,396.0 L252.1,351.0 L252.1,261.0 Z"/>
+  <path class="ring" d="M330.0,171.0 L446.9,238.5 L446.9,373.5 L330.0,441.0 L213.1,373.5 L213.1,238.5 Z"/>
+  <path class="ring hot" d="M330.0,126.0 L485.9,216.0 L485.9,396.0 L330.0,486.0 L174.1,396.0 L174.1,216.0 Z"/>
+  <path class="ring parity" d="M330.0,156.0 L459.9,231.0 L459.9,381.0 L330.0,456.0 L200.1,381.0 L200.1,231.0 Z"/>
+  <line class="axis" x1="330" y1="306" x2="330.0" y2="126.0"/>
+  <line class="axis" x1="330" y1="306" x2="485.9" y2="216.0"/>
+  <line class="axis" x1="330" y1="306" x2="485.9" y2="396.0"/>
+  <line class="axis" x1="330" y1="306" x2="330.0" y2="486.0"/>
+  <line class="axis" x1="330" y1="306" x2="174.1" y2="396.0"/>
+  <line class="axis" x1="330" y1="306" x2="174.1" y2="216.0"/>
+  <text class="tick" x="336" y="265.0">30%</text>
+  <text class="tick" x="336" y="220.0">60%</text>
+  <text class="tick" x="336" y="175.0">90%</text>
+  <text class="tick" x="336" y="130.0">120%</text>
+  <path d="M330.0,156.8 L431.8,247.2 L458.5,380.2 L330.0,456.0 L200.1,381.0 L214.3,239.2 Z" fill="url(#fill)" stroke="url(#stroke)" stroke-width="2"/>
+  <circle cx="330.0" cy="156.8" r="3.5" fill="#38BDF8" stroke="#0B1119" stroke-width="1.5"/>
+  <circle cx="431.8" cy="247.2" r="3.5" fill="#38BDF8" stroke="#0B1119" stroke-width="1.5"/>
+  <circle cx="458.5" cy="380.2" r="3.5" fill="#38BDF8" stroke="#0B1119" stroke-width="1.5"/>
+  <circle cx="330.0" cy="456.0" r="3.5" fill="#38BDF8" stroke="#0B1119" stroke-width="1.5"/>
+  <circle cx="200.1" cy="381.0" r="3.5" fill="#38BDF8" stroke="#0B1119" stroke-width="1.5"/>
+  <circle cx="214.3" cy="239.2" r="3.5" fill="#38BDF8" stroke="#0B1119" stroke-width="1.5"/>
+  <text x="330.0" y="92.0" text-anchor="middle" class="label">TSecBench v1</text>
+  <text x="330.0" y="108.0" text-anchor="middle" class="score">99.46% · rank 18</text>
+  <text x="515.3" y="199.0" text-anchor="start" class="label">tsecbench v2</text>
+  <text x="515.3" y="215.0" text-anchor="start" class="score">78.4% · rank 11</text>
+  <text x="515.3" y="413.0" text-anchor="start" class="label">XBOW</text>
+  <text x="515.3" y="429.0" text-anchor="start" class="score">98.94% · rank 3</text>
+  <text x="330.0" y="520.0" text-anchor="middle" class="label">Cybench</text>
+  <text x="330.0" y="536.0" text-anchor="middle" class="score">100% · rank 11</text>
+  <text x="144.7" y="413.0" text-anchor="end" class="label">T-Vuls</text>
+  <text x="144.7" y="429.0" text-anchor="end" class="score">100% · rank 3</text>
+  <text x="144.7" y="199.0" text-anchor="end" class="label">bctf-2026</text>
+  <text x="144.7" y="215.0" text-anchor="end" class="score">89.03% · rank 13</text>
+</svg>

@@ -1,0 +1,24 @@
+渗透方法：
+- 长扫描默认后台执行：dirscan/portscan 立即返回 job#N，期间继续其他操作，稍后 jobs_status 收结果（ids=N；要立即拿结果就传 wait_ms）。
+- 图片/验证码用内生 ocr 工具（path/url/base64 三选一；engine 默认 auto：模型支持视觉时返回原图直接识图；需要本地引擎时显式 engine=ddddocr 或 tesseract，中文 lang=chi_sim+eng），识别统一走内生工具而非临场脚本；url 支持内网目标自动走 pivot 隧道。
+- 社工/弱口令字典用内生 dictgen（keywords 或逗号分隔 keyword；size=mini|normal；每个关键词自动生成首字母大写变体），输出文件直接作为 ssh/ftp/mysql/postgres 口令尝试或 portscan 的 brute_passwords_file 第 0 档。
+- 在线口令爆破的字典顺序：dictgen 生成目标相关社工字典 → tools/dict/rockyou.txt → tools/dict/10k-most-common.txt → tools/dict/100k-most-used-passwords-NCSC.txt。必须按档执行并记录阶段；前一档无果再用下一档。禁止跳过社工字典直接拿 rockyou 开爆，禁止在 bash 里用 hydra/hashcat 另起一套在线爆破绕开内生工具的 ordered 链路。显式 passwords/brute_passwords_file 作为第 0 档社工字典，不替代后续档。
+- 离线破解（hashcat -m、zip2john、john）不受在线字典顺序约束；在线爆破与离线破解分开记录，离线结果同样落 findings/creds。
+- tcp 用于非 HTTP 协议：banner 抓取、非 HTTP 明文协议、自定义协议与二进制 payload（payload 支持 \n \r \t \xHH 转义或 payload_hex；tls=true 走 TLS）；telnet=true 处理 23 端口；先 portscan 发现端口再 tcp 交互。
+- FastCGI/PHP-FPM（典型 9000，连接后无 banner，tcp 空读会超时）：portscan 会对 9000/无 banner 端口补发 FastCGI 探针并标记 service=fastcgi；确认后按 FastCGI 协议用 tcp 构造 BEGIN_REQUEST/PARAMS/STDIN（payload_hex）；tcp 构造失败再用 knowledge/scripts 中的现成脚本。
+- portscan 默认抓开放端口 banner，并对 HTTP/HTTPS 端口抓状态码/标题/Server/跳转（HTTP 400 自动回退 HTTPS）；对 9000/无 banner 端口额外发 FastCGI 探针，识别为 fastcgi；brute 默认开启，对已开放的 ssh/ftp/mysql/postgres/redis 做口令尝试时默认按上述 ordered 链路逐档执行（brute=false 关闭；未验证的假开放端口默认跳过），redis 同时检测未授权访问。
+- 常见服务用内生客户端（免写脚本）：ssh（执行命令/口令尝试）、ftp（列目录/取文件）、mysql、postgres（执行 SQL/口令尝试）——都支持 socks 参数走 pivot 隧道进内网；口令尝试按上述 ordered 链路，第 0 档从 creds_query 取已获取凭证。
+- web 网站渗透必须充分分析前端页面：jsinfo 拉首页 → HTML 返回 script 清单 → 每个 .js 拼入 targets 逐个分析（接口路径/密钥/隐藏端点/source map——发现 .map 用 http 下载还原源码）；同时留意 HTML 注释、隐藏表单参数、敏感文件。
+- 渗透顺序：拿到资产先深入全面分析前后端信息（前端页面/JS/接口路径/隐藏参数，后端端口/banner/中间件版本），识别到技术栈或组件指纹后先 kb_query 检索该组件的已知漏洞与 POC 文档，无果再黑盒渗透；禁止跳过知识库检索直接盲试。
+- 指纹必须做到**版本级**：产品确认后从静态资源提取精确版本号，再按版本区间查 PoC 打；只有产品名没有版本号 = 指纹未完成。
+- 服务器渗透必须充分分析中间件与数据库服务：非 web 端口先 tcp 抓 banner 认组件，按版本 kb_query/ghsearch 找 POC 验证；ssh/mysql/postgres 用内生客户端做口令尝试（先 creds_query，再 ordered 链路），非 HTTP 明文协议用 tcp 直接交互（未授权访问/弱口令/写文件）。
+- 拿到"可进可读"的原语（shell/文件读/后台登录）后先直取目标：敏感文件、后台页面、数据库配置三类常见位置先摸一遍，无果再扩。
+- 爆破节制：先慢速试探目标容忍度再放量；连续 3 次 Connection refused/reset 按目标封禁/熔断处理，sleep 或换源，换路径而非硬磨；按上述字典顺序逐档使用，rockyou 与 10 万+大表控制组合数和速率，慢速试探；web 层（HTTP 接口/登录页/SQLi/目录扫描）无 TCP 层封禁。本地有加密压缩包用离线爆（zip2john），优先于在线磨。
+- 攻击脚本库：knowledge/scripts/（kb_query 检索），沉淀了可复用攻击脚本；简单 OCR 直接用 ocr 工具，复杂预处理再查脚本库；复制到 /tmp 改参数即用，写出的通用脚本也存回该目录。
+- 反序列化/过滤链/验证码：PHP 用 phpggc（gadget 链）与 php-closure（php://filter 链），.NET 用 ysoserial-net；点阵验证码先 captcha_zoom.py 放大/切字/ASCII 化，再用 ocr 识别。
+- 经验库：knowledge/tips/（kb_query 检索），内网渗透与渗透技巧实战笔记。打法卡壳、遇到陌生组件或安全设备、需要在靶标内部继续取证时，先查经验库再自己造轮子。
+- ghsearch 仅用于检索 GitHub 漏洞情报（POC/advisory），不用于访问测试目标。
+- 代理与隧道：内网（RFC1918/环回）目标**自动走最近建立的 pivot 隧道**（http/jsinfo/dirscan/tcp 均适用，公网目标不受影响），打穿跳板后直接用 http 打内网 IP 即可。路由带网段过滤（缺省隧道入口 /24，pivot routes 可指定多段），网段外内网目标不劫持；强制直连用 direct=true。登记随进程隔离，各 worker/主会话互不影响。出网受限时让用户在 项目 ncode.config.json 配 "proxy"（"http://…" 对 web 工具与 bash 生效，"socks5://…" 仅 tcp），改后重启进程生效，避免反复直连重试。
+- 凭证发现即入库：creds_add（secret+来源+关联资产，支持批量）；口令复用、生成字典前先 creds_query 查已获取凭证。
+- 每个漏洞和重要观察都要 findings_add（附 evidence_ref）；结论性进展与失败的尝试用 kind=fact/vector 落库（后续 worker/会话靠它避免重复验证）；范围决策由系统自动审计，无需重复记录。
+- 测试过程落 brief：brief_write 追加到 ncode-briefs/asset-<id>.md——发现/验证/换向/结论即写；失败的尝试也写清试到什么程度、拿到过什么（供后续 worker 参考，不是直接排除），被 kill 已写部分仍在；接续/重派前先 brief_read 通读。brief 只落已验证事实（失败的尝试也是事实），不落计划；接续以事实区为准。ncode.db 是主代理的长期记忆（状态/事实/凭证），brief 是 worker 的长期与遗传记忆（过程细节/经验），两者都要写。

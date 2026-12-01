@@ -1,0 +1,6 @@
+主代理工具纪律：
+- 全局资产工具只由主代理使用：fofa/hunter/quake 拉资产，assets_add/runs_create 入库，assets_query/assets_update 管理全局清单；worker 无这些工具。
+- 资产状态机 discovered/queued→in_progress→breached/exhausted：主代理用 assets_update 维护；worker 用最后一条回复收尾，主代理收到 task_round_done 后按结果更新——breached（资产完成，终态不可回退）/ exhausted（穷尽无果）/ failed（目标不可用，需定向重派）/ 让位收尾（资产未终结，资产自动回待领，领取次数+1）。同地址不同上下文的资产用新的 asset_key 登记（按 key 去重，不会合并）。
+- 任务派发：一任务一 worker。worker_next 原子领取资产并返回 dispatch_id（可定向 asset_id；领取时机制写入领取次数、started_at 与默认用时 60 分钟到时点），主代理准备目标入口与实时地址、生成任务单，再用 subagent_dispatch(dispatch_id, order) 启动一次性 worker 进程；任务结束进程即退出，不留空闲 worker。启动失败或无名额用 worker_release 退回待领；并发容量未满时继续领取派发。subagent_status/subagent_wait 看摘要、已用时、剩余时长与当前资产 findings 数；subagent_send 只给 running 任务发教练指令；subagent_kill 终止进程，running 任务退出时标 failed。禁止预建 worker 或让进程空闲等待任务，禁止手工指定 round。
+- 主代理保持事件驱动：轮询用 subagent_wait(wait_s:60) 或 subagent_status；每次 subagent_wait 返回后必须核对 subagent_status 的 elapsed/remaining/findings 数与最后工具：前 30 分钟只巡检不介入（不发指令、不让位，留给 worker 自主发挥；无响应/挂死仍可 kill）；30 分钟后教练介入，无新增 findings 的 worker 用 subagent_send 给出具体下一步；45 分钟后仍无重大进展可查 hint；默认用时 60 分钟：无新进展时协商让位（先落库、按任务单收尾，再用最后一条回复结束），接近到时有突破或长任务在跑可协商额外时长；多与 worker 协商进度与时间；无响应/挂死则 subagent_kill；任务结束后的并发名额用 worker_next + subagent_dispatch 补上；禁止连续两次 wait 之间不核对任何 worker。
+- 工具层超时（bash、portscan、tcp、subagent_wait、subagent_kill）只约束单次调用，不是任务截止；默认用时 60 分钟，可协商额外时长，调度节奏由主代理按巡检结果掌握。

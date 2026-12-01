@@ -1,0 +1,17 @@
+{
+	"prompt_profile": "benchmark",
+	"proxy": "",
+	"workers": {
+		"claude": {
+			"base_url": "",
+			"auth_token": "",
+			"model": ""
+		}
+	},
+	"apis": {
+		"fofa": { "email": "your-fofa-email", "key": "your-fofa-key" },
+		"hunter": { "key": "your-hunter-key" },
+		"quake": { "key": "your-quake-key" },
+		"github": "your-github-token"
+	}
+}
