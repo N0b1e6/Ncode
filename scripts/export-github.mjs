@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * 从当前仓库的 opensource 分支导出「无历史」的 GitHub 发布快照：
- * git archive（仅跟踪文件）→ 全新 git init → 单笔根提交 →（可选）推送。
+ * 增量导出 opensource 分支到 GitHub（正常 commit，不强推）：
+ * 首次 clone（或 init+push）；后续 pull → rsync → commit → push。
  *
  * 用法：
- *   node scripts/export-github.mjs                     # 仅本地导出到 _export/github
+ *   node scripts/export-github.mjs                     # 导出并推送
  *   node scripts/export-github.mjs --out D:/path       # 指定输出目录
- *   node scripts/export-github.mjs --remote <url>      # 导出并推送到远程 main
- *   node scripts/export-github.mjs --branch opensource # 源分支（默认 opensource）
- *   node scripts/export-github.mjs --message "..."     # 根提交信息
+ *   node scripts/export-github.mjs --branch opensource # 源分支
+ *   node scripts/export-github.mjs --remote <url>      # 远程仓库
+ *   node scripts/export-github.mjs --message "..."     # 覆盖提交信息
  */
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
@@ -24,14 +24,13 @@ const opt = (name, dflt) => {
 };
 const branch = opt("branch", "opensource");
 const out = resolve(opt("out", join(REPO, "_export", "github")));
-const remote = opt("remote", "");
-const message = opt("message", `Ncode 源码快照（${branch}）`);
+const remote = opt("remote", "https://github.com/N0b1e6/Ncode.git");
+const defaultMessage = opt("message", "");
 
 const git = (cwd, ...a) => execFileSync("git", a, { cwd, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" }).trim();
 
 const head = git(REPO, "rev-parse", "--short", branch);
-const dirty = git(REPO, "status", "--porcelain", "-uno", "--", ".");
-if (dirty) console.warn("[export] 警告：工作区有未提交改动（导出只取已提交内容，不受影响）");
+const subject = defaultMessage || git(REPO, "log", "-1", "--format=%s", branch);
 
 // 1) 快照解压到临时目录
 const tmp = mkdtempSync(join(tmpdir(), "ncode-gh-"));
@@ -41,26 +40,48 @@ try {
 	mkdirSync(tree, { recursive: true });
 	const sysTar = "C:/Windows/System32/tar.exe";
 	execFileSync(existsSync(sysTar) ? sysTar : "tar", ["-xf", join(tmp, "snap.tar"), "-C", tree], { stdio: "inherit" });
-	// 2) 目标目录（允许覆盖旧导出）
-	if (existsSync(out)) rmSync(out, { recursive: true, force: true });
-	mkdirSync(out, { recursive: true });
+
+	// 2) 目标目录：首次 clone，后续保留 .git 增量 commit
+	if (!existsSync(join(out, ".git"))) {
+		mkdirSync(out, { recursive: true });
+		git(out, "init", "-b", "main");
+		git(out, "remote", "add", "origin", remote);
+		console.log(`[export] 初始化 ${out} → ${remote}`);
+	} else {
+		// 拉最新（远端可能被网页编辑过）
+		try {
+			git(out, "pull", "origin", "main", "--ff-only");
+		} catch {
+			console.warn("[export] pull 失败（远端有分叉或首次推送前），继续");
+		}
+	}
+
+	// 3) 清空工作区（保留 .git），复制新快照
+	for (const entry of readdirSync(out)) {
+		if (entry === ".git") continue;
+		rmSync(join(out, entry), { recursive: true, force: true });
+	}
 	for (const entry of readdirSync(tree)) cpSync(join(tree, entry), join(out, entry), { recursive: true });
+
+	// 4) 检测有无实质变更
+	git(out, "add", "-A");
+	const status = git(out, "status", "--porcelain");
+	if (!status) {
+		console.log(`[export] ${head} 无变更，跳过提交`);
+	} else {
+		const files = status.split("\n").filter(Boolean).length;
+		git(out, "commit", "-m", `${subject} (${head})`);
+		console.log(`[export] 源=${branch}@${head} 变更 ${files} 文件：${subject}`);
+	}
+
+	// 5) 正常推送（不强推）
+	try {
+		git(out, "push", "-u", "origin", "main");
+		console.log(`[export] 已推送到 ${remote} (main)`);
+	} catch (e) {
+		// 首次推送远端可能为空仓
+		console.log(`[export] push: ${e.message?.slice(0, 120)}`);
+	}
 } finally {
 	rmSync(tmp, { recursive: true, force: true });
-}
-
-// 3) 全新仓库 + 单笔根提交
-git(out, "init", "-b", "main");
-git(out, "add", "-A");
-git(out, "commit", "-m", message);
-const count = git(out, "rev-list", "--count", "HEAD");
-const files = git(out, "ls-files").split("\n").filter(Boolean).length;
-console.log(`[export] ${out}`);
-console.log(`[export] 源=${branch}@${head} 提交数=${count} 文件数=${files}`);
-
-// 4) 可选推送
-if (remote) {
-	git(out, "remote", "add", "origin", remote);
-	git(out, "push", "-u", "origin", "main");
-	console.log(`[export] 已推送到 ${remote} (main)`);
 }
