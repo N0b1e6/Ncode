@@ -306,7 +306,7 @@ td.time.over { color: var(--color-bad); }
 .tool { border-left: 2px solid var(--color-accent); }
 .result { border-left: 2px solid var(--color-ok); font-family: var(--font-outlier); font-size: var(--text-xs); color: var(--color-ink-2); white-space: pre-wrap; }
 .result.err { border-left-color: var(--color-bad); }
-.msg.thinking { border-left: 2px solid var(--color-rule-2); color: var(--color-muted); }
+.msg.thinking { border-left: 2px solid var(--color-rule-2); color: var(--color-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tname { color: var(--color-accent); font-weight: 500; }
 .targs { color: var(--color-muted); font-family: var(--font-outlier); font-size: var(--text-xs); }
 .event { color: var(--color-muted); font-size: var(--text-xs); }
@@ -467,7 +467,7 @@ function renderEntry(e) {
     return "<div class='" + cls + "'>" + md(text) + "</div>";
   }
   if (e.kind === "thinking") {
-    return "<details class='msg thinking'><summary>思考过程，展开</summary><div>" + md(e.text || "") + "</div></details>";
+    return "<details class='msg thinking' open><summary>思考过程</summary><div>" + md(e.text || "") + "</div></details>";
   }
   if (e.kind === "event") return "<div class='event'>" + esc(e.text) + "</div>";
   if (e.kind === "user") return "<div class='msg user'>" + md(e.text || "") + "</div>";

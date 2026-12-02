@@ -343,7 +343,7 @@ export function ncodeFactory(pi: ExtensionAPI): void {
 		...(unattended ? { confirm: async () => true } : {}),
 	});
 	pi.on("tool_call", async (event, ctx) => {
-		if (!workerMode) recordMainToolCall(event.toolCallId, event.toolName, event.input);
+		if (!workerMode) recordMain({ kind: "tool", tool: event.toolName, args: event.input });
 		return gate(event, ctx);
 	});
 
@@ -365,15 +365,8 @@ export function ncodeFactory(pi: ExtensionAPI): void {
 		if (text) recordMain({ kind: "text", text });
 	});
 
-	// WebUI 主会话流：tool_call 记 input（tool_result 事件无 input），tool_result 时配对成块
-	const pendingToolCalls = new Map<string, { tool: string; args: unknown }>();
-	const recordMainToolCall = (id: string, tool: string, args: unknown): void => {
-		pendingToolCalls.set(id, { tool, args });
-	};
+	// WebUI 主会话流：tool_call 即时入流（阻塞中的 bash/sleep 也可见），tool_result 只记结果
 	const recordMainResult = (event: ToolResultEvent): void => {
-		const pending = pendingToolCalls.get(event.toolCallId);
-		pendingToolCalls.delete(event.toolCallId);
-		if (pending) recordMain({ kind: "tool", tool: pending.tool, args: pending.args });
 		const first = event.content?.[0];
 		const text = first && first.type === "text" ? first.text.slice(0, 4000) : "(无文本输出)";
 		recordMain({ kind: event.isError ? "error" : "result", text });
