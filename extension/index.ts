@@ -6,11 +6,12 @@
 
 import type { ExtensionFactory, InlineExtension } from "./pi-types.ts";
 import { makeCompactHandler, makeWorkerCompactHandler } from "./compact.ts";
-import { loadConfig, loadProjectScope } from "./config.ts";
+import { loadConfig } from "./config.ts";
 import { makeGateHandler } from "./gate.ts";
 import { makeJobsStatusTool, withAsyncJobs } from "./jobs.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolResultEvent } from "./pi-types.ts";
 import { getNcodePrompts } from "./prompt.ts";
+import { liveScope } from "./scope.ts";
 import { Store, type WorkerTaskWithAsset } from "./store.ts";
 import { type AssetsDeps, makeAssetTools } from "./tools/assets.ts";
 import { makeBriefTools } from "./tools/brief.ts";
@@ -38,7 +39,14 @@ import { makeTcpTool } from "./tools/tcp.ts";
 import { installTodoExtension } from "./tools/todo.ts";
 import { makeWorkerTaskTools } from "./tools/worker-tasks.ts";
 import { handleWorkerPaneKey, refreshWorkerPane } from "./tui.ts";
-import { recordMain, setWebUIDashProvider, setWebUIStatus, startWebUI, type ToolLogRow } from "./webui.ts";
+import {
+	recordMain,
+	setWebUIDashProvider,
+	setWebUIScopeAudit,
+	setWebUIStatus,
+	startWebUI,
+	type ToolLogRow,
+} from "./webui.ts";
 import { isWorkerMode, workerId } from "./worker-scope.ts";
 
 function textFromContent(content: unknown): string {
@@ -63,7 +71,9 @@ export function ncodeFactory(pi: ExtensionAPI): void {
 		process.env.LC_ALL ??= "C.UTF-8";
 	}
 	const config = loadConfig();
-	const scope = loadProjectScope(process.cwd());
+	// scope 实时读取：gate/http/recon 每次判定都拿最新 scope.json（mtime 缓存解析，损坏回退 last-good）。
+	// 主代理、worker、嵌套子代理共用该语义——文件一改（WebUI/手工编辑），下一次判定立即生效。
+	const scope = liveScope(process.cwd());
 
 	// 惰性建库：首次用到 ncode 工具/门禁才在项目文件夹生成 ncode.db
 	let storeInstance: Store | undefined;
@@ -225,6 +235,14 @@ export function ncodeFactory(pi: ExtensionAPI): void {
 			},
 			assetTools: (id, after) => storeProxy.listToolResultsForAsset(id, after) as unknown as ToolLogRow[],
 			runTools: (id, after) => storeProxy.listToolResultsForRun(id, after) as unknown as ToolLogRow[],
+		});
+		// WebUI scope 写入的审计留痕（POST /api/scope 成功后调用）
+		setWebUIScopeAudit((tool, target, decision, reason) => {
+			try {
+				storeProxy.audit(tool, target, decision, reason);
+			} catch {
+				/* db 留痕失败不阻塞 */
+			}
 		});
 		// 下方 worker 区：Alt+W 聚焦输入，Ctrl+←/→ 切 tab，↑/↓ 滚动，Enter 发送
 		let paneCtx: ExtensionContext | undefined;

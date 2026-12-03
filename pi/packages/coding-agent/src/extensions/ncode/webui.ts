@@ -2,6 +2,8 @@
  * WebUI——启动 pi 后在本机起浏览器界面（Hallmark Console 主题）：
  * - GET /            → 态势台账 + 单资产报告 + 主会话/worker 流 + 教练指令
  * - GET /api/state   → JSON：tabs / streams / strip / status / dash（run、计数、资产行）
+ * - GET  /api/scope  → 当前 scope.json（path/exists/raw/scope，实时解析）
+ * - POST /api/scope  → {raw} 校验 + 红线（blocked 只增不减、时间窗只收紧）+ 原子写 + 审计
  * - GET /api/asset/<id> → 单资产报告（findings / creds / 领取记录）
  * - GET /api/asset/<id>/tools?after= → 资产审计流（worker+嵌套子代理 toolcall）
  * - GET /api/run/<id>/tools?after=   → run 审计流（主代理 toolcall）
@@ -10,7 +12,16 @@
  * 前端增量渲染：1s 轮询绝不重建 inputline（打字不丢），流按 seq+条数追加。
  */
 
+import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import {
+	enforceScopeRedLines,
+	readScopeLive,
+	type ScopeConfigLike,
+	scopeFilePath,
+	validateScopeText,
+	writeScopeFile,
+} from "./scope.ts";
 import { sendWorkerMessage, type WorkerStreamEntry, workerSnapshots } from "./tools/subagent.ts";
 
 export interface WebStreamEntry {
@@ -110,6 +121,13 @@ let statusFn: (() => string) | undefined;
 
 export function setWebUIStatus(fn: (() => string) | undefined): void {
 	statusFn = fn;
+}
+
+let scopeAudit: ((tool: string, target: string, decision: string, reason: string) => void) | undefined;
+
+/** scope 写入审计：index 注入 store.audit，POST /api/scope 成功后调用。 */
+export function setWebUIScopeAudit(fn: typeof scopeAudit): void {
+	scopeAudit = fn;
 }
 
 export function recordMain(entry: WebStreamEntry): void {
@@ -380,7 +398,16 @@ details summary { cursor: pointer; }
   </div>
 
   <form class="inputline" id="inputline" hidden></form>
-  <footer class="statusbar" id="statusbar"><span id="status"></span><span class="statusmeta"><span class="poweredby">Powered by <b>N0b1e6</b></span><span class="measured">本机 / 127.0.0.1</span></span></footer>
+  <div id="scopepanel" hidden style="position:fixed;left:12px;bottom:44px;z-index:60;width:440px;max-width:92vw;background:#0b1220;color:#dbeafe;border:1px solid #334155;border-radius:8px;padding:10px;font:12px/1.5 ui-monospace,SFMono-Regular,monospace;box-shadow:0 8px 24px rgba(0,0,0,.45)">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><b>scope.json</b><span id="scopepath" style="opacity:.7"></span></div>
+    <textarea id="scopeta" spellcheck="false" style="width:100%;height:180px;box-sizing:border-box;background:#0f172a;color:#dbeafe;border:1px solid #334155;border-radius:6px;padding:6px;resize:vertical"></textarea>
+    <div style="margin-top:6px;display:flex;gap:8px;align-items:center">
+      <button type="button" id="scopesave" style="background:#1d4ed8;color:#fff;border:0;border-radius:6px;padding:4px 12px;cursor:pointer">保存</button>
+      <button type="button" id="scoperevert" style="background:transparent;color:#94a3b8;border:1px solid #334155;border-radius:6px;padding:4px 12px;cursor:pointer">还原</button>
+      <span id="scopemsg" style="opacity:.75"></span>
+    </div>
+  </div>
+  <footer class="statusbar" id="statusbar"><span id="status"></span><span class="statusmeta"><button type="button" id="scopebtn" style="background:transparent;color:#94a3b8;border:0;cursor:pointer;font:inherit;padding:0 8px 0 0">Scope</button><span class="poweredby">Powered by <b>N0b1e6</b></span><span class="measured">本机 / 127.0.0.1</span></span></footer>
 </div>
 <noscript><p class="noscript">此界面需要 JavaScript。</p></noscript>
 <script>
@@ -808,6 +835,37 @@ function sendMain(text) {
     });
 }
 
+function toggleScope() {
+  var panel = document.getElementById("scopepanel");
+  if (panel.hidden) {
+    fetch("/api/scope").then(function (r) { return r.json(); }).then(function (j) {
+      document.getElementById("scopepath").textContent = j.path || "";
+      document.getElementById("scopeta").value = j.exists ? (j.raw || "") : JSON.stringify(j.scope || {}, null, 2);
+      document.getElementById("scopemsg").textContent = j.exists ? "" : "scope.json 不存在，保存后创建";
+      panel.hidden = false;
+    });
+  } else { panel.hidden = true; }
+}
+function saveScope() {
+  var raw = document.getElementById("scopeta").value;
+  fetch("/api/scope", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ raw: raw }) })
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      var msg = document.getElementById("scopemsg");
+      if (j.ok) { msg.textContent = "已保存，立即生效"; notice = "scope.json 已更新"; updateNotice(); }
+      else { msg.textContent = "保存失败：" + (j.error || ""); }
+    });
+}
+function revertScope() {
+  fetch("/api/scope").then(function (r) { return r.json(); }).then(function (j) {
+    document.getElementById("scopeta").value = j.raw || "";
+    document.getElementById("scopemsg").textContent = "已还原为当前文件内容";
+  });
+}
+document.getElementById("scopebtn").addEventListener("click", toggleScope);
+document.getElementById("scopesave").addEventListener("click", saveScope);
+document.getElementById("scoperevert").addEventListener("click", revertScope);
+
 function updateStream(full) {
   var box = document.getElementById("stream");
   var entries = state.streams[active] || [];
@@ -982,6 +1040,19 @@ export function startWebUI(notify?: (msg: string) => void, onMain?: (text: strin
 					sendJson(res, 200, buildState());
 					return;
 				}
+				if (req.method === "GET" && req.url === "/api/scope") {
+					const dir = process.cwd();
+					const file = scopeFilePath(dir);
+					let raw = "";
+					let exists = true;
+					try {
+						raw = readFileSync(file, "utf8");
+					} catch {
+						exists = false;
+					}
+					sendJson(res, 200, { path: file, exists: exists, scope: readScopeLive(dir), raw: raw });
+					return;
+				}
 				const assetMatch = req.method === "GET" ? /^\/api\/asset\/(\d+)$/.exec(req.url ?? "") : null;
 				if (assetMatch) {
 					const report = dashProvider?.asset(Number(assetMatch[1]));
@@ -1040,6 +1111,37 @@ export function startWebUI(notify?: (msg: string) => void, onMain?: (text: strin
 					const text = String(parsed.text ?? "").slice(0, 16_000);
 					const result = await sendWorkerMessage(id, text);
 					sendJson(res, 200, result);
+					return;
+				}
+				if (req.method === "POST" && req.url === "/api/scope") {
+					const body = await readBody(req);
+					let parsedBody: { raw?: string } = {};
+					try {
+						parsedBody = JSON.parse(body);
+					} catch {
+						sendJson(res, 400, { ok: false, error: "无效 JSON" });
+						return;
+					}
+					const raw = String(parsedBody.raw ?? "");
+					const dir = process.cwd();
+					const prev = readScopeLive(dir);
+					let next: ScopeConfigLike;
+					try {
+						next = validateScopeText(raw);
+						enforceScopeRedLines(prev, next);
+					} catch (e) {
+						sendJson(res, 400, { ok: false, error: (e as Error).message });
+						return;
+					}
+					const nextScope = writeScopeFile(dir, raw);
+					const summary = `scope.json 更新（WebUI）：allowed_domains=${(nextScope.allowed_domains ?? []).length} allowed_cidrs=${(nextScope.allowed_cidrs ?? []).length} blocked=${(nextScope.blocked ?? []).length}${nextScope.time_window ? ` time_window=${nextScope.time_window}` : ""}`;
+					try {
+						scopeAudit?.("scope_config", "-", "update", summary);
+					} catch {
+						/* 留痕失败不阻塞写入 */
+					}
+					notify?.(summary);
+					sendJson(res, 200, { ok: true, scope: nextScope });
 					return;
 				}
 				res.writeHead(404);

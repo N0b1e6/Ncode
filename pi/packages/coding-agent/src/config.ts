@@ -642,7 +642,8 @@ export function getAgentDir(): string {
 		const bundled = join(dirname(process.execPath), "agent");
 		if (envDir) console.error(`[pi] LLM 配置来源: ${dir}（PI_CODING_AGENT_DIR）`);
 		else if (dir === bundled) console.error(`[pi] LLM 配置来源: ${dir}（二进制旁挂 agent/）`);
-		else if (existsSync(bundled)) console.error(`[pi] 旁挂 agent/ 含未解析占位符或无效 models.json，回退全局: ${dir}`);
+		else if (existsSync(bundled))
+			console.error(`[pi] 旁挂 agent/ 含未解析占位符或无效 models.json，回退全局: ${dir}`);
 	}
 	return dir;
 }

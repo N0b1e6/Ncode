@@ -5,6 +5,8 @@
  */
 
 import { lookup } from "node:dns/promises";
+import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 export interface ScopeConfigLike {
 	allowed_domains?: string[];
@@ -215,4 +217,136 @@ export function checkHostNoDns(host: string, scope: ScopeConfigLike): Verdict {
 	const blocked = blockedBy(host, scope);
 	if (blocked) return { action: "deny", reason: `命令引用了排除项目标 ${host}（${blocked}）` };
 	return { action: "confirm", reason: `目标 ${host} 不在授权范围内` };
+}
+
+// ---------------------------------------------------------------------------
+// scope.json 实时读取 / 原子写入（WebUI 热配置）
+// ---------------------------------------------------------------------------
+
+export function scopeFilePath(projectDir: string): string {
+	return join(projectDir, "scope.json");
+}
+
+interface LiveCacheEntry {
+	mtimeMs: number;
+	size: number;
+	scope: ScopeConfigLike;
+}
+
+const LIVE_CACHE = new Map<string, LiveCacheEntry>();
+const LAST_GOOD = new Map<string, ScopeConfigLike>();
+
+/**
+ * 实时读取 scope.json：mtime+size 未变走缓存；损坏回退 last-good；
+ * 文件缺失回退空对象（gate 的 BLOCKED_RE 硬底线仍兜底）。
+ * 主代理、worker、嵌套子代理各进程共用该语义——文件一改，下一次判定立即生效。
+ */
+export function readScopeLive(projectDir: string): ScopeConfigLike {
+	const file = scopeFilePath(projectDir);
+	let stat: { mtimeMs: number; size: number };
+	try {
+		const s = statSync(file);
+		stat = { mtimeMs: s.mtimeMs, size: s.size };
+	} catch (e) {
+		LIVE_CACHE.delete(file);
+		if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+		return LAST_GOOD.get(file) ?? {};
+	}
+	const hit = LIVE_CACHE.get(file);
+	if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.scope;
+	try {
+		const scope = JSON.parse(readFileSync(file, "utf8")) as ScopeConfigLike;
+		LIVE_CACHE.set(file, { ...stat, scope: scope });
+		LAST_GOOD.set(file, scope);
+		return scope;
+	} catch {
+		LIVE_CACHE.delete(file);
+		return LAST_GOOD.get(file) ?? {};
+	}
+}
+
+/** scope 实时代理：属性访问即读最新文件。gate/http/recon 无需感知缓存与热更新。 */
+export function liveScope(projectDir: string): ScopeConfigLike {
+	const target: ScopeConfigLike = {};
+	const handler: ProxyHandler<ScopeConfigLike> = {
+		get(_t, prop) {
+			const scope = readScopeLive(projectDir) as unknown as Record<string | symbol, unknown>;
+			const value = scope[prop];
+			return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(scope) : value;
+		},
+		has(_t, prop) {
+			return prop in (readScopeLive(projectDir) as object);
+		},
+		ownKeys() {
+			return Reflect.ownKeys(readScopeLive(projectDir) as object);
+		},
+		getOwnPropertyDescriptor(_t, prop) {
+			const desc = Reflect.getOwnPropertyDescriptor(readScopeLive(projectDir) as object, prop);
+			if (desc) desc.configurable = true;
+			return desc;
+		},
+	};
+	return new Proxy(target, handler) as ScopeConfigLike;
+}
+
+/** 校验 scope.json 文本：JSON 对象 + 字段类型；返回规范化后的对象。 */
+export function validateScopeText(raw: string): ScopeConfigLike {
+	const obj = JSON.parse(raw) as unknown;
+	if (obj === null || typeof obj !== "object" || Array.isArray(obj)) throw new Error("scope.json 必须是 JSON 对象");
+	const record = obj as Record<string, unknown>;
+	const stringArray = (value: unknown, name: string): string[] | undefined => {
+		if (value === undefined) return undefined;
+		if (!Array.isArray(value) || value.some((v) => typeof v !== "string"))
+			throw new Error(`${name} 必须是字符串数组`);
+		return value as string[];
+	};
+	const out: ScopeConfigLike = {};
+	const domains = stringArray(record.allowed_domains, "allowed_domains");
+	if (domains) out.allowed_domains = domains;
+	const cidrs = stringArray(record.allowed_cidrs, "allowed_cidrs");
+	if (cidrs) out.allowed_cidrs = cidrs;
+	const blocked = stringArray(record.blocked, "blocked");
+	if (blocked) out.blocked = blocked;
+	if (record.time_window !== undefined) {
+		if (typeof record.time_window !== "string") throw new Error(`time_window 必须是 "start/end" 字符串`);
+		out.time_window = record.time_window;
+	}
+	return out;
+}
+
+/**
+ * WebUI 写入红线：blocked 只增不减；time_window 只能收紧（缺省视为放宽）。
+ * 硬底线（gov.cn/edu.cn/mil）由 gate 的 BLOCKED_RE 兜底，与此无关。
+ */
+export function enforceScopeRedLines(prev: ScopeConfigLike, next: ScopeConfigLike): void {
+	const prevBlocked = prev.blocked ?? [];
+	const nextBlocked = next.blocked ?? [];
+	const missing = prevBlocked.filter((rule) => !nextBlocked.includes(rule));
+	if (missing.length) throw new Error(`blocked 项不可移除：${missing.join(", ")}`);
+	if (prev.time_window) {
+		if (!next.time_window) throw new Error("time_window 不可移除（只能收紧）");
+		const [prevStart, prevEnd] = prev.time_window.split("/");
+		const [nextStart, nextEnd] = next.time_window.split("/");
+		if (prevStart && nextStart && nextStart < prevStart)
+			throw new Error(`time_window 只能收紧（开始时间早于原窗口 ${prev.time_window}）`);
+		if (prevEnd && nextEnd && nextEnd > prevEnd)
+			throw new Error(`time_window 只能收紧（结束时间晚于原窗口 ${prev.time_window}）`);
+	}
+}
+
+/** 原子写 scope.json（tmp+rename），规范化为 2 空格缩进；写入后刷新实时缓存。 */
+export function writeScopeFile(projectDir: string, raw: string): ScopeConfigLike {
+	const scope = validateScopeText(raw);
+	const file = scopeFilePath(projectDir);
+	const tmp = join(projectDir, ".scope.json.tmp");
+	writeFileSync(tmp, `${JSON.stringify(scope, null, 2)}\n`, "utf8");
+	renameSync(tmp, file);
+	try {
+		const s = statSync(file);
+		LIVE_CACHE.set(file, { mtimeMs: s.mtimeMs, size: s.size, scope: scope });
+		LAST_GOOD.set(file, scope);
+	} catch {
+		/* 缓存刷新失败不影响写入结果 */
+	}
+	return scope;
 }

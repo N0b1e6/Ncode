@@ -160,6 +160,18 @@ function scoreFile(path: string, tokens: string[]): { score: number; title?: str
 	return scoreLine(raw, name, tokens);
 }
 
+/** 展示梯队：Python 脚本最前，其余脚本次之，普通文档/数据最后 */
+const PY_SUFFIX_RE = /\.py$/i;
+const OTHER_SCRIPT_SUFFIX_RE = /\.(java|sh|bash|zsh|pl|rb|go|js|mjs|cjs|ts|php|ps1|sql|ya?ml|jsonl|json)$/i;
+const TIER_TITLES = ["【第一梯队·Python 脚本】", "【第二梯队·其它脚本】", "【第三梯队·文档/数据】"];
+
+function tierOf(path: string): number {
+	const lower = path.toLowerCase();
+	if (PY_SUFFIX_RE.test(lower)) return 0;
+	if (OTHER_SCRIPT_SUFFIX_RE.test(lower)) return 1;
+	return 2;
+}
+
 /** rg 不可用时返回 undefined；成功无命中返回 [] */
 function rgFiles(dirs: string[], tokens: string[]): string[] | undefined {
 	if (dirs.length === 0 || tokens.length === 0) return [];
@@ -193,23 +205,32 @@ export function makeKbTool(_deps: KbDeps): ToolDefinition {
 			const idx = getRootIndex();
 			const tokens = queryTokens(String(params.keyword));
 			const limit = Math.max(1, Math.min(Number(params.limit ?? 20), 100));
-			let hits: { path: string; title?: string; score: number }[] = [];
+			let scored: { path: string; title?: string; score: number; tier: number }[] = [];
 			if (tokens.length > 0 && idx.files.length > 0) {
 				const paths = rgFiles(idx.dirsList, tokens);
 				const candidates = paths ?? idx.files.map((f) => f.path);
-				hits = candidates
+				scored = candidates
 					.map((p) => ({ path: p, ...scoreFile(p, tokens) }))
 					.filter((h) => h.score > 0)
-					.sort((a, b) => b.score - a.score)
-					.slice(0, limit);
+					.map((h) => ({ ...h, tier: tierOf(h.path) }))
+					.sort((a, b) => a.tier - b.tier || b.score - a.score);
 			}
-			const lines = hits.map((h) => `${h.path}${h.title ? ` — ${h.title}` : ""}`);
+			const hits: typeof scored = [];
+			const lines: string[] = [];
+			for (let tier = 0; tier < TIER_TITLES.length; tier++) {
+				const group = scored.filter((h) => h.tier === tier).slice(0, limit);
+				if (group.length === 0) continue;
+				hits.push(...group);
+				if (lines.length > 0) lines.push("");
+				lines.push(TIER_TITLES[tier]);
+				for (const h of group) lines.push(`${h.path}${h.title ? ` — ${h.title}` : ""}`);
+			}
 			const suffix = hits.length === 0 && idx.files.length > 0 ? "\n本地未命中，可用 ghsearch 检索 GitHub。" : "";
 			return {
 				content: [
 					{
 						type: "text",
-						text: `命中 ${hits.length} 条（目录 ${idx.dirs || "无"}；rg 不可用时回退索引 ${idx.files.length} 文件）\n${lines.join("\n")}${suffix}`,
+						text: `命中 ${hits.length} 条（目录 ${idx.dirs || "无"}；每档上限 ${limit}；rg 不可用时回退索引 ${idx.files.length} 文件）\n${lines.join("\n")}${suffix}`,
 					},
 				],
 				details: { count: hits.length, indexed: idx.files.length },

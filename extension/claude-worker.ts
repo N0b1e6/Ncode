@@ -19,7 +19,7 @@ import type {
 	SyncHookJSONOutput,
 } from "@anthropic-ai/claude-agent-sdk/core";
 import crossSpawn from "cross-spawn";
-import { resolveAgentDir, type NcodeConfig } from "./config.ts";
+import { type NcodeConfig, resolveAgentDir } from "./config.ts";
 import { getNcodePrompts } from "./prompt.ts";
 import type { WorkerTaskWithAsset } from "./store.ts";
 

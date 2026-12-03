@@ -3,7 +3,7 @@
 """打包纯净 ncode 运行包（windows / linux）。
 
 必需（缺失即失败）：
-  pi 二进制、bin/agent、bin/{scope.json,AGENTS.md,claude-skills}、prompts/、knowledge/、tools/
+  pi 二进制、bin/agent、bin/{scope.json,AGENTS.md,claude-skills}、knowledge/、prompts/、tools/
 可选（缺失只告警，仍产出最小可运行包）：
   pi 旁挂（package.json/theme/export-html/photon wasm/docs/README/CHANGELOG）——优先 binaries/，回退源码树
   ncode-tunnel（pivot neoreg 隧道；GPLv3，不随源码仓分发）
@@ -151,7 +151,7 @@ def copy_sidecars(staging):
 
 def copy_to(src, staging, dest_name):
     if not os.path.exists(src):
-        raise SystemExit("缺少资源: %s（源码仓不含资产；见 README「发行资产与目录结构」，把资产解压到 knowledge/、tools/）" % src)
+        raise SystemExit("缺少资源: %s" % src)
     dst = os.path.join(staging, dest_name)
     if os.path.isdir(src):
         shutil.copytree(src, dst)
