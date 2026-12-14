@@ -63,8 +63,19 @@ try {
 	}
 	for (const entry of readdirSync(tree)) cpSync(join(tree, entry), join(out, entry), { recursive: true });
 
-	// 4) 检测有无实质变更
+	// 4) 恢复可执行位：Windows tar 解包丢 +x，按源分支 ls-tree 批量补回
 	git(out, "add", "-A");
+	const execPaths = git(REPO, "ls-tree", "-r", branch)
+		.split("\n")
+		.filter(Boolean)
+		.map((l) => /^100755 (?:blob|commit) [0-9a-f]+\t(.+)$/.exec(l)?.[1])
+		.filter(Boolean);
+	for (let i = 0; i < execPaths.length; i += 100) {
+		git(out, "update-index", "--chmod=+x", "--", ...execPaths.slice(i, i + 100));
+	}
+	if (execPaths.length) console.log(`[export] 恢复 ${execPaths.length} 个文件的可执行位`);
+
+	// 5) 检测有无实质变更
 	const status = git(out, "status", "--porcelain");
 	if (!status) {
 		console.log(`[export] ${head} 无变更，跳过提交`);
@@ -74,7 +85,7 @@ try {
 		console.log(`[export] 源=${branch}@${head} 变更 ${files} 文件：${subject}`);
 	}
 
-	// 5) 正常推送（不强推）
+	// 6) 正常推送（不强推）
 	try {
 		git(out, "push", "-u", "origin", "main");
 		console.log(`[export] 已推送到 ${remote} (main)`);
