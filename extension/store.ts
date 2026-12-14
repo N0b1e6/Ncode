@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS assets (
   note TEXT,
   in_scope INTEGER,
   spawn_count INTEGER NOT NULL DEFAULT 0,
+  -- 平台元数据：难度与成果数，用于首轮调度（hard/多 flag 强制 thinking=max）
+  difficulty TEXT,
+  flag_count INTEGER,
   -- 已废弃（默认解题时间 60 分钟由领取文本执行（可协商延长），不再写列；保留列兼容旧库）；领取次数=spawn_count
   pivot_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -135,12 +138,16 @@ export interface WorkerTaskWithAsset extends WorkerTaskRow {
 	description: string | null;
 	note: string | null;
 	asset_status: string;
+	difficulty: string | null;
+	flag_count: number | null;
 }
 
 export class Store {
+	readonly projectDir: string;
 	private db: SqliteDatabase;
 
 	constructor(projectDir: string) {
+		this.projectDir = projectDir;
 		mkdirSync(projectDir, { recursive: true });
 		this.db = openDatabase(join(projectDir, "ncode.db"));
 		this.db.exec("PRAGMA journal_mode = WAL");
@@ -154,6 +161,12 @@ export class Store {
 		const assetCols = this.db.prepare("PRAGMA table_info(assets)").all() as { name: string }[];
 		if (!assetCols.some((c) => c.name === "spawn_count")) {
 			this.db.exec("ALTER TABLE assets ADD COLUMN spawn_count INTEGER NOT NULL DEFAULT 0");
+		}
+		if (!assetCols.some((c) => c.name === "difficulty")) {
+			this.db.exec("ALTER TABLE assets ADD COLUMN difficulty TEXT");
+		}
+		if (!assetCols.some((c) => c.name === "flag_count")) {
+			this.db.exec("ALTER TABLE assets ADD COLUMN flag_count INTEGER");
 		}
 		if (!assetCols.some((c) => c.name === "pivot_at")) {
 			this.db.exec("ALTER TABLE assets ADD COLUMN pivot_at TEXT");
@@ -287,12 +300,14 @@ COMMIT;
 			tags?: string;
 			source?: string;
 			in_scope?: number | null;
+			difficulty?: string;
+			flag_count?: number;
 		}[],
 	): { added: number; updated: number; skipped: number; ids: number[] } {
 		const findKey = this.db.prepare("SELECT id FROM assets WHERE run_id = ? AND asset_key = ?");
 		const insert = this.db.prepare(
-			`INSERT INTO assets (run_id, asset_key, description, source, tags, note, in_scope)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO assets (run_id, asset_key, description, source, tags, note, in_scope, difficulty, flag_count)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		);
 		let added = 0;
 		let updated = 0;
@@ -315,6 +330,8 @@ COMMIT;
 					set("tags", it.tags);
 					set("note", it.note);
 					set("in_scope", it.in_scope);
+					set("difficulty", it.difficulty);
+					set("flag_count", it.flag_count);
 					if (sets.length > 0) {
 						vals.push(existing.id);
 						this.db.prepare(`UPDATE assets SET ${sets.join(", ")} WHERE id = ?`).run(...vals);
@@ -336,6 +353,8 @@ COMMIT;
 				it.tags ?? null,
 				it.note ?? null,
 				it.in_scope ?? null,
+				it.difficulty ?? null,
+				it.flag_count ?? null,
 			);
 			added++;
 			ids.push(Number(r.lastInsertRowid));
@@ -685,7 +704,7 @@ COMMIT;
 		vals.push(Math.min(Math.max(Number(opts?.limit ?? 100), 1), 500));
 		return this.db
 			.prepare(
-				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status
+				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status, a.difficulty, a.flag_count
 				 FROM worker_tasks wt JOIN assets a ON a.id = wt.asset_id
 				 WHERE ${conds.join(" AND ")}
 				 ORDER BY CASE wt.state WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
@@ -697,7 +716,7 @@ COMMIT;
 	listAllWorkerTasks(runId: number, limit = 500): WorkerTaskWithAsset[] {
 		return this.db
 			.prepare(
-				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status
+				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status, a.difficulty, a.flag_count
 				 FROM worker_tasks wt JOIN assets a ON a.id = wt.asset_id
 				 WHERE wt.run_id = ?
 				 ORDER BY CASE wt.state WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
@@ -710,7 +729,7 @@ COMMIT;
 	listRunningWorkerTasks(): WorkerTaskWithAsset[] {
 		return this.db
 			.prepare(
-				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status
+				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status, a.difficulty, a.flag_count
 				 FROM worker_tasks wt JOIN assets a ON a.id = wt.asset_id
 				 WHERE wt.state = 'running' ORDER BY wt.id ASC`,
 			)
@@ -720,7 +739,7 @@ COMMIT;
 	getWorkerTaskById(id: number): WorkerTaskWithAsset | undefined {
 		return this.db
 			.prepare(
-				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status
+				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status, a.difficulty, a.flag_count
 				 FROM worker_tasks wt JOIN assets a ON a.id = wt.asset_id WHERE wt.id = ?`,
 			)
 			.get(id) as WorkerTaskWithAsset | undefined;
@@ -730,7 +749,7 @@ COMMIT;
 	getWorkerTaskByAsset(runId: number, assetId: number): WorkerTaskWithAsset | undefined {
 		return this.db
 			.prepare(
-				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status
+				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status, a.difficulty, a.flag_count
 				 FROM worker_tasks wt JOIN assets a ON a.id = wt.asset_id
 				 WHERE wt.run_id = ? AND wt.asset_id = ?
 				 ORDER BY CASE wt.state WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
@@ -742,7 +761,7 @@ COMMIT;
 	getRunningWorkerTask(workerId: string): WorkerTaskWithAsset | undefined {
 		return this.db
 			.prepare(
-				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status
+				`SELECT wt.*, a.asset_key, a.description, a.note, a.status AS asset_status, a.difficulty, a.flag_count
 				 FROM worker_tasks wt JOIN assets a ON a.id = wt.asset_id
 				 WHERE wt.worker_id = ? AND wt.state = 'running' ORDER BY wt.id DESC LIMIT 1`,
 			)

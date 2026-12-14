@@ -6,6 +6,7 @@
 import { Type } from "@sinclair/typebox";
 import type { ToolDefinition } from "../pi-types.ts";
 import type { Store, WorkerTaskWithAsset } from "../store.ts";
+import { resolveToolBudget, toolBudgetLine, type ToolBudget } from "../tool-budget.ts";
 import { workerId } from "../worker-scope.ts";
 
 export interface WorkerTaskDeps {
@@ -41,18 +42,20 @@ function fmtShanghai(ms: number): string {
 	return `${g("year")}-${g("month")}-${g("day")} ${g("hour")}:${g("minute")}:${g("second")}`;
 }
 
-/** 领取信息行：默认解题时间 60 分钟，可协商延长；无新进展到期让位；第 2 次起换面 */
-export function claimLines(task: WorkerTaskWithAsset, backend: "pi" | "claude" = "pi"): string[] {
+/** 领取信息行：每轮工具调用预算按项目配置解析（缺省 200 次 + 10 次额度），第 2 次起换面 */
+export function claimLines(
+	task: WorkerTaskWithAsset,
+	backend: "pi" | "claude" = "pi",
+	budget: ToolBudget = resolveToolBudget(),
+): string[] {
 	const round = Number(task.round ?? 1);
 	const startedMs = parseDbTime(task.started_at);
-	const deadlineMs = startedMs + 60 * 60_000;
-	const deadline = `默认解题时间 60 分钟，到时点 ${Number.isFinite(deadlineMs) ? fmtShanghai(deadlineMs) : "-"}（UTC+8）：接近到时有突破或长任务在跑，向主代理申请额外时长，由双方协商；到期无新进展按协商让位——`;
 	const lines = [
 		`领取：第 ${round} 次；领取时戳：${Number.isFinite(startedMs) ? fmtShanghai(startedMs) : (task.started_at ?? "-")}（UTC+8）。`,
-		deadline +
+		toolBudgetLine(budget) +
 			(backend === "claude"
-				? "把结论、已打/未达路径与下一步写进最后一条回复。"
-				: "先 findings_add/brief_write 落库，按任务单要求收尾，然后 worker_task_done(round_done) 交回队列。"),
+				? "收到收尾消息后先落库，再用最后一条回复写结论、已打/未达与下一步。"
+				: "收到收尾消息后先 findings_add/brief_write 落库，再用 worker_task_done(round_done) 交回队列。"),
 	];
 	if (round >= 2) {
 		lines.push(
@@ -78,7 +81,7 @@ export function makeWorkerTaskTools(deps: WorkerTaskDeps): ToolDefinition[] {
 			description:
 				"结束当前 running 任务：breached（拿到洞）/ exhausted（穷尽无洞）/ failed（目标不可用等）/ " +
 				"round_done（让位/收尾：资产未终结但需交回队列，资产自动回待领，无需主代理重派）。" +
-				"本进程只处理一个资产；worker_task_done 后立即结束回合，机制随后结束本进程。",
+				"本进程只处理一个资产；worker_task_done 交回队列后，用最后一条回复写清已打/未达/下一步并结束回合，机制随后结束本进程。",
 			promptSnippet: "worker_task_done: 结束当前资产（breached/exhausted/failed/round_done）",
 			parameters: Type.Object({
 				outcome: Type.Union([

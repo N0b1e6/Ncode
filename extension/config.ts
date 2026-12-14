@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { ToolBudgetConfig } from "./tool-budget.ts";
 
 export interface ApisConfig {
 	fofa?: { email: string; key: string };
@@ -18,6 +19,8 @@ export interface NcodeConfig {
 	prompt_profile?: string;
 	/** 提示词根目录（含 <profile>/main.md、worker.md、AGENTS.md）；缺省按 cwd/prompts、exe 旁 prompts 查找 */
 	prompt_dir?: string;
+	/** 每轮工具调用预算：calls 次后注入收尾，grace 次后强关；缺省 200/10 */
+	tool_budget?: ToolBudgetConfig;
 	workers?: {
 		/** worker 后端：claude（默认，Claude Code Agent SDK）或 pi（pi --mode rpc） */
 		backend?: "pi" | "claude";
@@ -47,13 +50,18 @@ export interface ScopeConfig {
 
 export const EMPTY_SCOPE: ScopeConfig = {};
 
-/** 项目级配置：与 scope.json 同目录同风格，项目自包含（密钥/代理/worker 路径随项目走），无全局层 */
-export function projectConfigPath(projectDir = process.cwd()): string {
-	return join(projectDir, "ncode.config.json");
+/** 项目根：worker 进程经 NCODE_PROJECT_DIR 指回主代理项目目录；主进程缺省 cwd。 */
+export function projectDir(): string {
+	return process.env.NCODE_PROJECT_DIR?.trim() || process.cwd();
 }
 
-export function loadConfig(projectDir = process.cwd()): NcodeConfig {
-	const p = projectConfigPath(projectDir);
+/** 项目级配置：与 scope.json 同目录同风格，项目自包含（密钥/代理/worker 路径随项目走），无全局层 */
+export function projectConfigPath(dir = projectDir()): string {
+	return join(dir, "ncode.config.json");
+}
+
+export function loadConfig(dir = projectDir()): NcodeConfig {
+	const p = projectConfigPath(dir);
 	if (!existsSync(p)) return {};
 	try {
 		return JSON.parse(readFileSync(p, "utf8")) as NcodeConfig;

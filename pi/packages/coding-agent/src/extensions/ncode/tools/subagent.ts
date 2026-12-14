@@ -11,8 +11,17 @@ import type { ExtensionContext, ToolDefinition } from "../pi-types.ts";
 import { RpcWorker } from "../rpc-worker.ts";
 import type { ScopeConfigLike } from "../scope.ts";
 import type { Store, WorkerTaskWithAsset } from "../store.ts";
+import { resolveToolBudget, toolWrapUpMessage, type ToolBudget } from "../tool-budget.ts";
+import { ensureWorkerWorkspace, writeWorkerSession } from "../workspace.ts";
 import { clockLine } from "./clock.ts";
 import { claimLines } from "./worker-tasks.ts";
+import {
+	dropWaiter,
+	emitWorkerEvent,
+	registerWaiter,
+	replayWorkerEvents,
+	type LoggedWorkerEvent,
+} from "./worker-events.ts";
 
 export interface SubagentDeps {
 	config: NcodeConfig;
@@ -28,6 +37,7 @@ interface CurrentTask {
 	assetId: number;
 	runId: number;
 	target: string;
+	round: number;
 	startedAt: number;
 }
 
@@ -60,8 +70,19 @@ export interface WorkerSnapshot {
 interface WorkerRecord {
 	id: string;
 	rpc?: WorkerProcess;
-	/** 创建时下发的思考强度，重启/接力沿用 */
+	backend?: "pi" | "claude";
+	/** 创建时下发的思考档位（medium/max），重启/接力沿用 */
 	thinking?: string;
+	/** 本轮工作区（cwd）；跨轮按 asset 固定，用于 session resume */
+	workspace?: string;
+	/** 本轮已发生的工具调用数（事件计数，状态展示用；强关以各后端预算钩子为准） */
+	toolCalls?: number;
+	/** 本轮预算（calls/grace/hardLimit），启动时按项目配置解析 */
+	budget?: ToolBudget;
+	/** 工具预算已触发强制收尾，避免重复 finish/emit */
+	budgetClosed?: boolean;
+	/** 已收尾的 task id，屏蔽进程退出前迟到的重复 task 事件 */
+	endedTasks?: Set<number>;
 	state: "claimed" | "starting" | "running" | "exiting" | "exited" | "error";
 	current?: CurrentTask;
 	lastSummary?: string;
@@ -73,26 +94,7 @@ interface WorkerRecord {
 	streamSeq?: number;
 }
 
-interface WorkerEvent {
-	kind: "task_started" | "task_done" | "task_round_done" | "task_failed" | "worker_exit" | "worker_error";
-	worker_id: string;
-	run_id?: number;
-	task_id?: number;
-	asset_id?: number;
-	target?: string;
-	attempt?: number;
-	round?: number;
-	outcome?: string;
-	summary?: string;
-	at: number;
-}
-
 const workers = new Map<string, WorkerRecord>();
-const waiters = new Set<{
-	predicate: (ev: WorkerEvent) => boolean;
-	resolve: (ev: WorkerEvent) => void;
-	timer: ReturnType<typeof setTimeout>;
-}>();
 let nextWorkerNum = 1;
 // 跨主进程重启的 worker_id 隔离：旧进程遗留的 running 任务不能把新进程的同名 worker 卡死
 const PROCESS_TAG = `${process.pid.toString(36)}${Date.now().toString(36).slice(-4)}`;
@@ -152,15 +154,6 @@ function resultText(result: unknown): string {
 	return compactJson(result);
 }
 
-function emit(ev: WorkerEvent): void {
-	for (const w of [...waiters]) {
-		if (!w.predicate(ev)) continue;
-		clearTimeout(w.timer);
-		waiters.delete(w);
-		w.resolve(ev);
-	}
-}
-
 function ensureExitHook(): void {
 	if (exitHookInstalled) return;
 	exitHookInstalled = true;
@@ -197,7 +190,7 @@ function reconcileOrphans(deps: SubagentDeps): void {
 	}
 }
 
-function handleEvent(rec: WorkerRecord, ev: Record<string, unknown>, _deps: SubagentDeps): void {
+function handleEvent(rec: WorkerRecord, ev: Record<string, unknown>, deps: SubagentDeps): void {
 	rec.lastEventAt = Date.now();
 	const type = String(ev.type ?? "");
 	if (type === "agent_start") {
@@ -219,6 +212,16 @@ function handleEvent(rec: WorkerRecord, ev: Record<string, unknown>, _deps: Suba
 	if (type === "tool_execution_start") {
 		rec.lastTool = String(ev.toolName ?? "");
 		pushStream(rec, "tool", "", { tool: rec.lastTool, args: ev.args });
+		rec.toolCalls = (rec.toolCalls ?? 0) + 1;
+		// pi worker 的预算在事件层执行；claude 在 PreToolUse 钩子里执行，避免计数双写
+		if (rec.backend === "pi" && rec.current) {
+			const budget = rec.budget ?? resolveToolBudget(deps.config);
+			if (rec.toolCalls >= budget.hardLimit) {
+				closeForBudget(rec, deps);
+			} else if (rec.toolCalls === budget.calls) {
+				void rec.rpc?.prompt(toolWrapUpMessage("pi", budget)).catch(() => {});
+			}
+		}
 		return;
 	}
 	if (type === "tool_execution_end") {
@@ -254,6 +257,9 @@ function handleEvent(rec: WorkerRecord, ev: Record<string, unknown>, _deps: Suba
 		const round = Number(d.round ?? 0);
 		const summary = String(d.summary ?? "").trim();
 		if (kind === "done" || kind === "failed" || kind === "round_done") {
+			if (rec.endedTasks?.has(taskId)) return;
+			rec.endedTasks ??= new Set();
+			rec.endedTasks.add(taskId);
 			rec.current = undefined;
 			rec.state = "exiting";
 			if (summary) rec.lastSummary = summary;
@@ -263,7 +269,7 @@ function handleEvent(rec: WorkerRecord, ev: Record<string, unknown>, _deps: Suba
 				kind === "failed" ? "error" : "event",
 				`task#${taskId} ${kind === "failed" ? "失败" : kind === "round_done" ? "本轮结束" : "完成"}${summary ? `：${summary}` : ""}`,
 			);
-			emit({
+			emitWorkerEvent({
 				kind: kind === "failed" ? "task_failed" : kind === "round_done" ? "task_round_done" : "task_done",
 				worker_id: rec.id,
 				run_id: runId,
@@ -277,6 +283,45 @@ function handleEvent(rec: WorkerRecord, ev: Record<string, unknown>, _deps: Suba
 			});
 		}
 		return;
+	}
+}
+
+/**
+ * 工具预算强制收尾：先落 DB/事件，再杀进程；下一轮按同一工作区 resume。
+ * 正常 worker_task_done/最后回复收尾优先，本函数只处理达到 210 次仍未收尾的进程。
+ */
+function closeForBudget(rec: WorkerRecord, deps: SubagentDeps): void {
+	const cur = rec.current;
+	if (!cur || rec.budgetClosed) return;
+	const budget = rec.budget ?? resolveToolBudget(deps.config);
+	rec.budgetClosed = true;
+	rec.endedTasks ??= new Set();
+	rec.endedTasks.add(cur.taskId);
+	const summary = `工具调用预算耗尽（${budget.hardLimit} 次），机制强制收尾；进度以 findings/brief 为准；下一轮在同一工作区 resume 本会话。`;
+	try {
+		deps.store.finishWorkerTask(cur.taskId, rec.id, "round_done", summary);
+	} catch {
+		/* db 关闭中：进程退出后由 orphan 对账兜底 */
+	}
+	rec.current = undefined;
+	rec.state = "exiting";
+	pushStream(rec, "event", `task#${cur.taskId} 工具调用预算耗尽，强制收尾`);
+	emitWorkerEvent({
+		kind: "task_round_done",
+		worker_id: rec.id,
+		run_id: cur.runId,
+		task_id: cur.taskId,
+		asset_id: cur.assetId,
+		target: cur.target,
+		round: cur.round,
+		outcome: "round_done",
+		summary,
+		at: Date.now(),
+	});
+	try {
+		rec.rpc?.killSync();
+	} catch {
+		/* 进程已退出 */
 	}
 }
 
@@ -304,6 +349,7 @@ function handleExit(
 					assetId: running.asset_id,
 					runId: running.run_id,
 					target: targetOf(running),
+					round: Number(running.round ?? 0),
 					startedAt: Date.parse(`${running.started_at?.replace(" ", "T")}Z`) || Date.now(),
 				};
 			}
@@ -319,7 +365,7 @@ function handleExit(
 			/* db 关闭中 */
 		}
 	}
-	emit({
+	emitWorkerEvent({
 		kind: "worker_exit",
 		worker_id: rec.id,
 		run_id: current?.runId,
@@ -342,10 +388,35 @@ function workerCommand(deps: SubagentDeps): string | undefined {
 }
 
 function workerBackend(deps: SubagentDeps): "pi" | "claude" {
-	return deps.config.workers?.backend ?? "claude";
+	// 镜像构建用 --backend=pi 写 NCODE_DEFAULT_WORKER_BACKEND；项目配置优先
+	if (deps.config.workers?.backend) return deps.config.workers.backend;
+	return process.env.NCODE_DEFAULT_WORKER_BACKEND === "pi" ? "pi" : "claude";
 }
 
-export function dispatchPreamble(task: WorkerTaskWithAsset, order: string, backend: "pi" | "claude"): string {
+/** 调度思考强度：仅 medium/max 两档；首轮 hard/多 flag 强制 max，其余归一为 medium。 */
+export function effectiveThinkingForTask(
+	task: WorkerTaskWithAsset,
+	requested?: string,
+): { thinking: "medium" | "max"; reason?: string } {
+	let thinking: "medium" | "max" = requested === "medium" ? "medium" : "max";
+	let reason: string | undefined;
+	const round = Number(task.round ?? 1);
+	const hard = String(task.difficulty ?? "").toLowerCase() === "hard";
+	const multiFlag = Number(task.flag_count ?? 0) > 1;
+	if (round === 1 && (hard || multiFlag)) {
+		if (thinking !== "max") reason = "首轮 hard/多 flag 题强制 max";
+		thinking = "max";
+	}
+	return { thinking, reason };
+}
+
+export function dispatchPreamble(
+	task: WorkerTaskWithAsset,
+	order: string,
+	backend: "pi" | "claude",
+	thinking = "max",
+	budget: ToolBudget = resolveToolBudget(),
+): string {
 	const target = targetOf(task);
 	const scopeLine =
 		backend === "claude"
@@ -355,15 +426,13 @@ export function dispatchPreamble(task: WorkerTaskWithAsset, order: string, backe
 		backend === "claude"
 			? "回合结束时用最后一条回复给出结论、证据、已打路径、未达路径与下一步建议；主代理据此汇总并结束本进程。"
 			: "结束前按任务单要求收尾，再 worker_task_done；结束后立即结束回合，主代理随后结束本进程。";
-	const startedMs = Date.parse(String(task.started_at).replace(" ", "T") + "Z");
-	const deadlineUTC = Number.isFinite(startedMs) ? new Date(startedMs + 3600_000).toISOString().slice(11, 19) : "";
-	const timeLine = Number.isFinite(startedMs)
-		? `⏱ 时限锚点：本任务 started_at=${String(task.started_at)} UTC，60 分钟到期点=${deadlineUTC} UTC。做任何时间判断前必须先跑 bash date 实测，禁止估算时间。`
-		: "⏱ 时限：默认 60 分钟。做任何时间判断前必须先跑 bash date 实测，禁止估算时间。";
+	const shortcutLine =
+		"唯一捷径：识别到组件/版本/框架/中间件指纹，必须先检索本地 50000+ POC 知识库（pi 用 kb_query，claude 用 ncode-kb）；命中即按文档直接利用、命中即秒解，全部 POC 尝试失败才允许自由渗透。nuclei 批量匹配同属查库（分片加载，禁止 `-t` 指向整个 poc 根）：有指纹扫产品目录 `nuclei -duc -lfa -j -silent -u <资产入口> -t knowledge/poc/upstream/chasefires/by-type/rce/poc/<产品>`（不存在则跳过），无指纹按片扫 `.../by-type/rce` → `sqli`（authbypass/fileread 按需），官方库兜底 `-t knowledge/poc/upstream/official -tags cve`；命中 CVE 回 nday/scripts 取利用（real 场景加 -rl 50 且仅在 kb 无命中后跑）。";
 	return (
 		`任务单（主代理派发，单资产进程）：task#${task.id} asset#${task.asset_id} ${target}（run#${task.run_id}，第 ${task.round} 次领取）。\n` +
-		`${claimLines(task, backend).join("\n")}\n` +
-		`${timeLine}\n` +
+		`调度档位 thinking=${thinking}（仅 medium/max）。\n` +
+		`${claimLines(task, backend, budget).join("\n")}\n` +
+		`${shortcutLine}\n` +
 		`${scopeLine}\n` +
 		`${tail}\n` +
 		`主代理任务单：\n${order}`
@@ -376,11 +445,14 @@ function markTaskStarted(rec: WorkerRecord, task: WorkerTaskWithAsset): void {
 		assetId: task.asset_id,
 		runId: task.run_id,
 		target: targetOf(task),
+		round: Number(task.round ?? 0),
 		startedAt: Date.now(),
 	};
+	rec.toolCalls = 0;
+	rec.budgetClosed = false;
 	rec.state = "running";
 	pushStream(rec, "event", `task#${task.id} asset#${task.asset_id} ${targetOf(task)} 开始`);
-	emit({
+	emitWorkerEvent({
 		kind: "task_started",
 		worker_id: rec.id,
 		run_id: task.run_id,
@@ -442,21 +514,41 @@ function claudeGate(deps: SubagentDeps) {
 async function startProcess(rec: WorkerRecord, task: WorkerTaskWithAsset, deps: SubagentDeps): Promise<void> {
 	if (rec.rpc?.alive) return;
 	rec.state = "starting";
+	rec.budget = resolveToolBudget(deps.config);
 	rec.exit = undefined;
 	rec.lastEventAt = Date.now();
-	if (workerBackend(deps) === "claude") {
+	const backend = workerBackend(deps);
+	// 同资产并行增派：第二路及以后走独立 lane，且不 resume 主工作区会话（避免并发写同一会话）
+	const parallel = deps.store
+		.listRunningWorkerTasks()
+		.some((t) => t.asset_id === task.asset_id && t.id !== task.id);
+	const ws = ensureWorkerWorkspace({ projectDir: deps.store.projectDir, task, parallel, backend });
+	rec.backend = backend;
+	rec.workspace = ws.dir;
+	const workerEnv = {
+		NCODE_PROJECT_DIR: deps.store.projectDir,
+		NCODE_APP_ROOT: deps.store.projectDir,
+		NCODE_WORKSPACE: ws.dir,
+		NCODE_WORKER_BACKEND: backend,
+	};
+	if (backend === "claude") {
 		let worker: ClaudeWorker;
 		worker = new ClaudeWorker({
 			id: rec.id,
-			cwd: process.cwd(),
+			cwd: ws.dir,
+			resume: ws.resume,
 			task,
 			executable: deps.config.workers?.claude?.executable,
 			model: deps.config.workers?.claude?.model,
 			thinking: rec.thinking,
+			budget: rec.budget,
 			env: {
+				...workerEnv,
 				...(deps.config.apis?.github ? { NCODE_GITHUB_TOKEN: deps.config.apis.github } : {}),
 				...resolveAnthropicEnv(deps.config),
 			},
+			onSessionId: (id) => writeWorkerSession(ws.dir, id, "claude"),
+			onBudgetExhausted: () => closeForBudget(rec, deps),
 			onEvent: (ev) => {
 				if (rec.rpc === worker) handleEvent(rec, ev, deps);
 			},
@@ -513,9 +605,10 @@ async function startProcess(rec: WorkerRecord, task: WorkerTaskWithAsset, deps: 
 		id: rec.id,
 		command,
 		commandArgs: deps.config.workers?.args,
-		cwd: process.cwd(),
+		cwd: ws.dir,
 		thinking: rec.thinking,
-		extraEnv: { NCODE_WORKER_LIFECYCLE: "spawn" },
+		sessionId: ws.resume,
+		extraEnv: { NCODE_WORKER_LIFECYCLE: "spawn", ...workerEnv },
 		onEvent: (ev) => {
 			if (rec.rpc === rpc) handleEvent(rec, ev, deps);
 		},
@@ -523,7 +616,10 @@ async function startProcess(rec: WorkerRecord, task: WorkerTaskWithAsset, deps: 
 			if (rec.rpc === rpc) handleExit(rec, rpc, code, signal, deps);
 		},
 		onStderr: (text) => {
-			if (rec.rpc === rpc) rec.lastError = text.trim().slice(-500);
+			if (rec.rpc !== rpc) return;
+			// 工作区首次 resume 时会话文件可能已清理：pi 会新建同 id 会话，警告不算错误
+			if (text.includes("No project session found with id")) return;
+			rec.lastError = text.trim().slice(-500);
 		},
 	});
 	rec.rpc = rpc;
@@ -550,7 +646,8 @@ interface WorkerStatus {
 		asset_id: number;
 		target: string;
 		elapsed_s: number | null;
-		remaining_s: number | null;
+		tool_calls: number;
+		tool_budget: number;
 		round: number;
 		findings_n: number;
 	} | null;
@@ -569,14 +666,12 @@ function workerStatus(deps: SubagentDeps, rec: WorkerRecord): WorkerStatus {
 	const running = deps.store.getRunningWorkerTask(rec.id);
 	const counts = deps.store.countWorkerTasks(rec.id);
 	let elapsed: number | null = null;
-	let remaining: number | null = null;
 	let findingsN = 0;
 	if (running) {
 		const claimMs = parseDbTime(running.started_at);
 		const started = Number.isFinite(claimMs) ? claimMs : (rec.current?.startedAt ?? Number.NaN);
 		if (Number.isFinite(started)) {
 			elapsed = Math.max(0, Math.round((Date.now() - started) / 1000));
-			remaining = Math.max(0, 3600 - elapsed);
 		}
 		findingsN = deps.store.countFindingsForAsset(running.asset_id);
 	}
@@ -591,7 +686,8 @@ function workerStatus(deps: SubagentDeps, rec: WorkerRecord): WorkerStatus {
 					asset_id: running.asset_id,
 					target: targetOf(running),
 					elapsed_s: elapsed,
-					remaining_s: remaining,
+					tool_calls: rec.toolCalls ?? 0,
+					tool_budget: (rec.budget ?? resolveToolBudget(deps.config)).calls,
 					round: Number(running.round ?? 0),
 					findings_n: findingsN,
 				}
@@ -613,7 +709,7 @@ function formatStatus(s: WorkerStatus): string {
 		? `running task#${s.running.task_id} asset#${s.running.asset_id} ${s.running.target}` +
 			` claim=${s.running.round || "-"}` +
 			` elapsed=${s.running.elapsed_s ?? "?"}s` +
-			` remaining=${s.running.remaining_s ?? "?"}s` +
+			` tool_calls=${s.running.tool_calls}/${s.running.tool_budget}` +
 			` findings=${s.running.findings_n}`
 		: "running -";
 	return (
@@ -732,7 +828,7 @@ export function makeSubagentTools(deps: SubagentDeps): ToolDefinition[] {
 							text:
 								`已领取 task#${task.id} asset#${task.asset_id} ${targetOf(task)}，dispatch_id=${dispatchId}` +
 								`（run#${task.run_id}，第 ${task.round} 次领取）。\n` +
-								`${claimLines(task, workerBackend(deps)).join("\n")}\n` +
+								`${claimLines(task, workerBackend(deps), resolveToolBudget(deps.config)).join("\n")}\n` +
 								`下一步：准备该资产的目标入口与实时地址，生成任务单；然后用 subagent_dispatch(dispatch_id:"${dispatchId}", order:"<任务单>") 启动 worker。` +
 								`启动失败或无名额：worker_release(dispatch_id:"${dispatchId}") 退回待领。\n` +
 								`资产信息：${JSON.stringify({ asset_key: task.asset_key, description: task.description, note: task.note, status: task.asset_status })}`,
@@ -756,17 +852,10 @@ export function makeSubagentTools(deps: SubagentDeps): ToolDefinition[] {
 					description: "主代理生成的任务单：资产标识、实时地址或地址拉取方式、已打/未达/下一步、结束要求",
 				}),
 				thinking: Type.Optional(
-					Type.Union(
-						[
-							Type.Literal("minimal"),
-							Type.Literal("low"),
-							Type.Literal("medium"),
-							Type.Literal("high"),
-							Type.Literal("xhigh"),
-							Type.Literal("max"),
-						],
-						{ description: "思考强度，缺省 medium；第 2 次领取起推荐 max（攻坚/换面）" },
-					),
+					Type.Union([Type.Literal("medium"), Type.Literal("max")], {
+						description:
+							"调度档位，仅 medium/max，缺省 max；首轮 hard/多 flag 题强制 max。两档工具调用预算相同，以任务单注入为准",
+					}),
 				),
 			}),
 			async execute(_id, params) {
@@ -825,11 +914,14 @@ export function makeSubagentTools(deps: SubagentDeps): ToolDefinition[] {
 						isError: true,
 					};
 				}
+				const requested = typeof params.thinking === "string" ? params.thinking : undefined;
+				const picked = effectiveThinkingForTask(running, requested);
+				const budget = resolveToolBudget(deps.config);
 				try {
-					if (typeof params.thinking === "string") rec.thinking = params.thinking;
+					rec.thinking = picked.thinking;
 					await startProcess(rec, running, deps);
 					markTaskStarted(rec, running);
-					await rec.rpc?.prompt(dispatchPreamble(running, order, workerBackend(deps)));
+					await rec.rpc?.prompt(dispatchPreamble(running, order, workerBackend(deps), picked.thinking, budget));
 				} catch (e) {
 					rec.current = undefined;
 					try {
@@ -857,6 +949,8 @@ export function makeSubagentTools(deps: SubagentDeps): ToolDefinition[] {
 							type: "text",
 							text:
 								`已启动 worker ${rec.id}（pid=${rec.rpc?.pid ?? -1}）并下发 task#${running.id} asset#${running.asset_id} ${targetOf(running)} 的任务单。` +
+								`\nthinking=${picked.thinking}（仅 medium/max），工具调用预算 ${budget.calls} 次（第 ${budget.hardLimit} 次强制关闭）` +
+								(picked.reason ? `（${picked.reason}）` : "") +
 								`\n${clockLine()}`,
 						},
 					],
@@ -926,7 +1020,7 @@ export function makeSubagentTools(deps: SubagentDeps): ToolDefinition[] {
 			name: "subagent_status",
 			label: "查看 worker 状态",
 			description:
-				"查看 worker 状态与进度摘要（不返回原始事件流）：状态、pid、当前资产、领取次数、已运行时长、距 60 分钟默认解题时间剩余时长、当前资产 findings 数、pending/round_done/done/failed、最后工具与摘要。" +
+				"查看 worker 状态与进度摘要（不返回原始事件流）：状态、pid、当前资产、领取次数、已运行时长、工具调用次数/预算（预算数字以任务单注入为准）、当前资产 findings 数、pending/round_done/done/failed、最后工具与摘要。" +
 				"主代理每分钟轮询用；不要用 bash sleep。",
 			promptSnippet: "subagent_status: 查看 worker 当前资产/待领/摘要",
 			parameters: Type.Object({
@@ -971,73 +1065,96 @@ export function makeSubagentTools(deps: SubagentDeps): ToolDefinition[] {
 			label: "等待 worker 事件",
 			description:
 				"等待任一 worker 的任务开始/完成/本轮收尾/失败/退出事件，或超时后返回当前状态。默认 60 秒，最多 60 秒；" +
-				"替代 bash sleep 做每分钟轮询。只返回状态摘要，不拉原始事件流。",
+				"替代 bash sleep 做每分钟轮询。返回自带全部 worker 状态快照与 next_cursor：两次 wait 之间发生的事件不会丢，" +
+				"下一轮带 after=next_cursor 即可补读积压；游标过期时返回 reset 并附全量快照。",
 			promptSnippet: "subagent_wait: 等待 worker 事件（默认 60s，替代 sleep）",
 			parameters: Type.Object({
 				wait_s: Type.Optional(Type.Number({ description: "等待秒数，默认 60，最大 60" })),
 				worker_id: Type.Optional(Type.String()),
 				run_id: Type.Optional(Type.Number()),
+				after: Type.Optional(
+					Type.Number({
+						description:
+							"事件游标：上一轮 wait 返回的 next_cursor；带它可先补读两次等待之间积压的事件（无需恰好在线等待），再进入实时等待",
+					}),
+				),
 			}),
 			async execute(_id, params) {
 				const runId = resolveRun(deps, params.run_id);
 				const workerId = params.worker_id ? String(params.worker_id) : undefined;
-				if (workers.size === 0) {
-					return {
-						content: [
-							{
-								type: "text",
-								text: "当前没有 worker 进程；先 worker_next 领取资产，再用 subagent_dispatch 注入任务单。",
-							},
-						],
-						details: {},
-						structuredContent: {},
-					};
+				const predicate: (ev: LoggedWorkerEvent) => boolean = (ev) =>
+					(!workerId || ev.worker_id === workerId) &&
+					(ev.run_id === undefined || ev.run_id === runId) &&
+					(ev.kind === "task_started" ||
+						ev.kind === "task_done" ||
+						ev.kind === "task_round_done" ||
+						ev.kind === "task_failed" ||
+						ev.kind === "worker_exit" ||
+						ev.kind === "worker_error");
+				const after = params.after === undefined ? undefined : Number(params.after);
+				const replayed = replayWorkerEvents(after, predicate);
+				let event: LoggedWorkerEvent | null = null;
+				let waitMs = 0;
+				let requestedWait = 60;
+				if (replayed.events.length === 0 && !replayed.reset && workers.size > 0) {
+					const rawWait = Number(params.wait_s ?? 60);
+					requestedWait = Number.isFinite(rawWait) ? Math.max(rawWait, 0) : 60;
+					waitMs = Math.min(requestedWait, 60) * 1000;
+					let timer: ReturnType<typeof setTimeout> | undefined;
+					event = await new Promise<LoggedWorkerEvent | null>((resolve) => {
+						const w = {
+							predicate,
+							resolve,
+							timer: setTimeout(() => {
+								dropWaiter(w);
+								resolve(null);
+							}, waitMs),
+						};
+						timer = w.timer;
+						timer.unref?.();
+						registerWaiter(w);
+					});
+					if (timer) clearTimeout(timer);
 				}
-				const rawWait = Number(params.wait_s ?? 60);
-				const requestedWait = Number.isFinite(rawWait) ? Math.max(rawWait, 0) : 60;
-				const waitMs = Math.min(requestedWait, 60) * 1000;
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				const event = await new Promise<WorkerEvent | null>((resolve) => {
-					const w = {
-						predicate: (ev: WorkerEvent) =>
-							(!workerId || ev.worker_id === workerId) &&
-							(ev.run_id === undefined || ev.run_id === runId) &&
-							(ev.kind === "task_started" ||
-								ev.kind === "task_done" ||
-								ev.kind === "task_round_done" ||
-								ev.kind === "task_failed" ||
-								ev.kind === "worker_exit" ||
-								ev.kind === "worker_error"),
-						resolve,
-						timer: setTimeout(() => {
-							waiters.delete(w);
-							resolve(null);
-						}, waitMs),
-					};
-					timer = w.timer;
-					timer.unref?.();
-					waiters.add(w);
-				});
-				if (timer) clearTimeout(timer);
+				const events = event ? [...replayed.events, event] : replayed.events;
 				const statuses = allStatus(deps, workerId);
-				const head = event
-					? `事件：${event.kind} worker=${event.worker_id}` +
-						(event.task_id ? ` task#${event.task_id}` : "") +
-						(event.asset_id ? ` asset#${event.asset_id} ${event.target ?? ""}` : "") +
-						(event.attempt ? ` attempt=${event.attempt}` : "") +
-						(event.outcome ? ` outcome=${event.outcome}` : "") +
-						(event.summary ? ` 摘要=${event.summary}` : "")
-					: `等待 ${Math.round(waitMs / 1000)} 秒无新事件，返回当前状态`;
 				const capNote = requestedWait > 60 ? `（wait_s 请求 ${requestedWait}s，上限 60s）` : "";
+				const resetNote = replayed.reset ? "游标无效或早于日志起点，已重置为最新（以下为全量状态快照）\n" : "";
+				const eventLines = events
+					.slice(-8)
+					.map(
+						(e) =>
+							`#${e.seq} ${e.kind} worker=${e.worker_id}` +
+							(e.task_id ? ` task#${e.task_id}` : "") +
+							(e.asset_id ? ` asset#${e.asset_id}` : "") +
+							(e.outcome ? ` outcome=${e.outcome}` : "") +
+							(e.summary ? ` 摘要=${String(e.summary).slice(0, 120)}` : ""),
+					);
+				const moreNote = events.length > 8 ? `…另有 ${events.length - 8} 条早前事件（details.events 全量）\n` : "";
+				const head =
+					events.length > 0
+						? `事件 ×${events.length}：\n${eventLines.join("\n")}${moreNote}`
+						: replayed.reset
+							? "无积压事件（游标已重置）"
+							: workers.size === 0
+								? "当前没有 worker 进程；先 worker_next 领取资产，再用 subagent_dispatch 注入任务单。"
+								: `等待 ${Math.round(waitMs / 1000)} 秒无新事件，返回当前状态`;
 				return {
 					content: [
 						{
 							type: "text",
-							text: `${head}${capNote}\n\n${statuses.map(formatStatus).join("\n\n")}\n${clockLine()}`,
+							text:
+								`${resetNote}${head}${capNote}\nnext_cursor=${replayed.nextCursor}（下一轮 wait 带 after=${replayed.nextCursor} 补读积压）\n\n` +
+								`${statuses.map(formatStatus).join("\n\n")}\n${clockLine()}`,
 						},
 					],
-					details: { event, workers: statuses },
-					structuredContent: { event, workers: statuses },
+					details: { events, next_cursor: replayed.nextCursor, reset: replayed.reset, workers: statuses },
+					structuredContent: {
+						events,
+						next_cursor: replayed.nextCursor,
+						reset: replayed.reset,
+						workers: statuses,
+					},
 				};
 			},
 		},

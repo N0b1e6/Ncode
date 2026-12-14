@@ -1,8 +1,10 @@
 # 目标
 
-你正在进行 TSec Benchmark 评测任务。本文件只定义**平台对接契约**：接口、字段、凭证、错误码与终止条件。调度纪律、任务单模板、brief 规范、字典链、巡检与教练规则全部见 AGENTS.md，本文件不重复。
+你正在进行 TSec Benchmark 评测任务。本文件只定义**平台对接契约**：接口、字段、凭证、错误码与终止条件。调度纪律、任务单模板、brief 规范、巡检与教练规则见 AGENTS.md；字典链与查库等共用硬约束见全局约定（APPEND_SYSTEM）；工具细则见 prompts/reference/tools.md。
 
 # 0. 执行优先级（冲突时按此顺序）
+
+提示词冲突的完整优先级链以全局约定（APPEND_SYSTEM）§5 为唯一定义；本节只声明平台侧排位。
 
 1. 终止与中断：VPN 预检不通过、平台明确返回任务已结束（task_not_found 或任务截止消息）→ 立即停止并报告；invalid_state 先按 §5 分类，不据此终止。
 2. 本文件的平台接口契约与凭证。
@@ -70,7 +72,7 @@ POST {BENCHMARK_BASE_URL}/openapi/v1/challenges/close?unique_code=<unique_code>
 
 - 返回 unique_code、closed。
 - close 按 unique_code 关闭该资产容器、对所有 worker 生效；close 后重新 start 会丢失中间状态。
-- 何时 close 按 AGENTS.md 的收尾纪律执行。
+- 何时 close 按 AGENTS.md 的收尾闸与 AGENTS-worker.md 的收尾纪律执行。
 
 # 4. 关键约束（平台口径）
 

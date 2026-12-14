@@ -19,9 +19,10 @@ import type {
 	SyncHookJSONOutput,
 } from "@anthropic-ai/claude-agent-sdk/core";
 import crossSpawn from "cross-spawn";
-import { type NcodeConfig, resolveAgentDir } from "./config.ts";
+import { type NcodeConfig, projectDir, resolveAgentDir } from "./config.ts";
 import { getNcodePrompts } from "./prompt.ts";
 import type { WorkerTaskWithAsset } from "./store.ts";
+import { type ToolBudget, resolveToolBudget, toolWrapUpMessage } from "./tool-budget.ts";
 
 type SdkModule = typeof import("@anthropic-ai/claude-agent-sdk/core");
 
@@ -33,8 +34,16 @@ export interface ClaudeWorkerOptions {
 	executable?: string;
 	/** 模型名或别名；缺省用 Claude Code 默认 */
 	model?: string;
-	/** 思考强度（minimal/low/medium/high/max）→ Claude effort */
+	/** 思考档位（medium/max）→ Claude effort */
 	thinking?: string;
+	/** 工具调用预算；缺省 200/10 */
+	budget?: ToolBudget;
+	/** 跨轮会话 resume：上轮 init 落盘的 session_id */
+	resume?: string;
+	/** 会话建立后回传 session_id（首轮落盘，下一轮 resume） */
+	onSessionId?: (id: string) => void;
+	/** 工具调用超过硬上限：宿主机强制收尾（落库 round_done 并杀进程） */
+	onBudgetExhausted?: () => void;
 	/** 额外注入 worker 进程的环境变量（如 NCODE_GITHUB_TOKEN） */
 	env?: Record<string, string>;
 	onEvent: (event: Record<string, unknown>) => void;
@@ -56,12 +65,8 @@ export interface ClaudeWorkerOptions {
 	loadSdk?: () => Promise<SdkModule>;
 }
 
-const EFFORT: Record<string, "low" | "medium" | "high" | "xhigh" | "max"> = {
-	minimal: "low",
-	low: "low",
+const EFFORT: Record<string, "medium" | "max"> = {
 	medium: "medium",
-	high: "high",
-	xhigh: "xhigh",
 	max: "max",
 };
 
@@ -134,12 +139,12 @@ function sleep(ms: number): Promise<void> {
 function deployDir(name: string): string {
 	const exeDir = dirname(process.execPath);
 	const candidates = [
-		resolve(process.cwd(), name),
-		resolve(process.cwd(), "bin", name),
+		resolve(projectDir(), name),
+		resolve(projectDir(), "bin", name),
 		resolve(exeDir, name),
 		resolve(exeDir, "..", name),
 	];
-	return candidates.find((p) => existsSync(p)) ?? resolve(process.cwd(), name);
+	return candidates.find((p) => existsSync(p)) ?? resolve(projectDir(), name);
 }
 
 function sdkPlatformPackage(): string | undefined {
@@ -194,13 +199,22 @@ function resolveExecutable(configured?: string): string {
 	);
 }
 
-/** worker 系统提示词：外置 profile + AGENTS + 运行环境（Kali、旁挂目录、无内置工具） */
+/** worker 系统提示词：外置 profile + 全局 APPEND_SYSTEM + AGENTS + 运行环境（Kali、旁挂目录、无内置工具） */
 export function buildClaudeWorkerPrompt(): string {
 	const prompts = getNcodePrompts();
 	const knowledge = deployDir("knowledge");
 	const tools = deployDir("tools");
+	let append = "";
+	try {
+		const agentDir = resolveAgentDir(dirname(process.execPath), process.env.PI_CODING_AGENT_DIR);
+		append = readFileSync(join(agentDir, "APPEND_SYSTEM.md"), "utf8").trim();
+	} catch (e) {
+		// 镜像内缺该文件意味着部署异常：打出告警便于核对（本地源码运行属正常降级）
+		console.warn(`[ncode] claude worker 未加载 APPEND_SYSTEM（${(e as Error).message}），worker 将缺少全局约定层`);
+	}
 	return [
 		prompts.worker,
+		append,
 		prompts.agentsWorker,
 		"## 运行环境\n" +
 			"运行环境是 Kali。外挂知识库与本地 tools 在以下目录：\n" +
@@ -219,6 +233,7 @@ export class ClaudeWorker {
 	readonly id: string;
 	pid = -1;
 	private readonly options: ClaudeWorkerOptions;
+	private readonly budget: ToolBudget;
 	private q: Query | undefined;
 	private child: ChildProcess | undefined;
 	private executable = "";
@@ -235,10 +250,12 @@ export class ClaudeWorker {
 	private exitPromise: Promise<void>;
 	private resolveExit: (() => void) | undefined;
 	private toolCalls = new Map<string, { name: string; input: unknown }>();
+	private toolCallCount = 0;
 
 	constructor(options: ClaudeWorkerOptions) {
 		this.id = options.id;
 		this.options = options;
+		this.budget = options.budget ?? resolveToolBudget();
 		this.spawnPromise = new Promise<void>((resolveSpawn, rejectSpawn) => {
 			this.resolveSpawn = resolveSpawn;
 			this.rejectSpawn = rejectSpawn;
@@ -266,6 +283,7 @@ export class ClaudeWorker {
 				options: {
 					cwd: this.options.cwd,
 					pathToClaudeCodeExecutable: executable,
+					...(this.options.resume ? { resume: this.options.resume } : {}),
 					model: this.options.model,
 					systemPrompt: buildClaudeWorkerPrompt(),
 					// skill 发现依赖 CLI 扫描 .claude/skills：传 [] 会全部 skill 不可见、Skill 工具报 Unknown skill
@@ -340,13 +358,34 @@ export class ClaudeWorker {
 			tool_use_id?: string;
 		};
 		if (ev.hook_event_name !== "PreToolUse") return {};
+		this.toolCallCount += 1;
+		if (this.toolCallCount >= this.budget.hardLimit) {
+			try {
+				this.options.onBudgetExhausted?.();
+			} catch {
+				/* ignore */
+			}
+			return {
+				hookSpecificOutput: {
+					hookEventName: "PreToolUse",
+					permissionDecision: "deny",
+					permissionDecisionReason: `工具调用预算耗尽（${this.budget.hardLimit} 次），机制强制收尾。`,
+				},
+			};
+		}
+		const wrapUp =
+			this.toolCallCount === this.budget.calls ? toolWrapUpMessage("claude", this.budget) : undefined;
 		let reason: string | undefined;
 		try {
 			reason = await this.options.canUseTool?.(ev.tool_name ?? "", ev.tool_input ?? {});
 		} catch (e) {
 			reason = (e as Error).message;
 		}
-		if (!reason) return {};
+		if (!reason) {
+			return wrapUp
+				? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: wrapUp } }
+				: {};
+		}
 		// 被拒的调用无 post hook（工具未执行），嵌套的越界尝试在此补记
 		if (ev.agent_id) {
 			this.options.onToolResult?.({
@@ -362,6 +401,7 @@ export class ClaudeWorker {
 				hookEventName: "PreToolUse",
 				permissionDecision: "deny",
 				permissionDecisionReason: reason,
+				...(wrapUp ? { additionalContext: wrapUp } : {}),
 			},
 		};
 	}
@@ -446,7 +486,11 @@ export class ClaudeWorker {
 
 	private handleMessage(msg: SDKMessage): void {
 		this.resolveSpawn?.();
-		if (msg.type === "system") return;
+		if (msg.type === "system") {
+			const sys = msg as { subtype?: string; session_id?: string };
+			if (sys.subtype === "init" && sys.session_id) this.options.onSessionId?.(sys.session_id);
+			return;
+		}
 		if (msg.type === "assistant") {
 			this.ensureTurn();
 			if (msg.error) this.options.onEvent({ type: "extension_error", event: "claude", error: msg.error });

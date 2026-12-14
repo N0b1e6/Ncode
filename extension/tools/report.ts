@@ -5,6 +5,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Type } from "@sinclair/typebox";
+import { projectDir } from "../config.ts";
 import type { ToolDefinition } from "../pi-types.ts";
 import type { Store } from "../store.ts";
 
@@ -103,7 +104,7 @@ export function makeReportTool(deps: ReportDeps): ToolDefinition {
 
 			const outPath = params.out
 				? String(params.out)
-				: join(process.cwd(), "report", `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.md`);
+				: join(projectDir(), "report", `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.md`);
 			// dirname 兜底：out 为裸文件名时 dirname 返回 "."，不能把文件名本身当目录建
 			mkdirSync(dirname(outPath), { recursive: true });
 			writeFileSync(outPath, lines.join("\n"), "utf8");

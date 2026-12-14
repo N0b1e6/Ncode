@@ -8,7 +8,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig } from "./config.ts";
+import { loadConfig, projectDir } from "./config.ts";
 
 export interface NcodePromptBundle {
 	profile: string;
@@ -34,12 +34,12 @@ function promptRoots(): string[] {
 	const roots: string[] = [];
 	const push = (p: string | undefined) => {
 		if (!p) return;
-		const abs = resolve(process.cwd(), p);
+		const abs = resolve(projectDir(), p);
 		if (!roots.includes(abs)) roots.push(abs);
 	};
 	push(process.env.NCODE_PROMPTS_DIR?.trim());
 	push(loadConfig().prompt_dir?.trim());
-	push(join(process.cwd(), "prompts"));
+	push(join(projectDir(), "prompts"));
 	push(join(dirname(process.execPath), "prompts"));
 	push(join(dirname(process.execPath), "..", "prompts"));
 	// 源码运行/测试：extension/ 的上级即仓库根
@@ -81,8 +81,8 @@ function findAgents(profile: string, root: string): { path: string; content: str
 			// 包内布局：prompts/ 与 AGENTS.md 同级；源码布局：仓库根或 bin/
 			join(root, "..", "AGENTS.md"),
 			join(root, "..", "bin", "AGENTS.md"),
-			join(process.cwd(), "AGENTS.md"),
-			join(process.cwd(), "bin", "AGENTS.md"),
+			join(projectDir(), "AGENTS.md"),
+			join(projectDir(), "bin", "AGENTS.md"),
 			join(dirname(process.execPath), "AGENTS.md"),
 			join(dirname(process.execPath), "..", "AGENTS.md"),
 		);
@@ -103,8 +103,8 @@ function findAgentsWorker(
 		candidates.push(
 			join(root, "..", "AGENTS-worker.md"),
 			join(root, "..", "bin", "AGENTS-worker.md"),
-			join(process.cwd(), "AGENTS-worker.md"),
-			join(process.cwd(), "bin", "AGENTS-worker.md"),
+			join(projectDir(), "AGENTS-worker.md"),
+			join(projectDir(), "bin", "AGENTS-worker.md"),
 			join(dirname(process.execPath), "AGENTS-worker.md"),
 			join(dirname(process.execPath), "..", "AGENTS-worker.md"),
 		);
@@ -116,7 +116,7 @@ function findAgentsWorker(
 }
 
 function lifecycleNote(): string {
-	return "spawn——一任务一 worker：任务单由主代理在启动会话时注入，worker 以最后一条回复结束回合，进程由主代理侧机制结束后退出；不存在空闲 worker 等任务。";
+	return "spawn——一任务一 worker：任务单由主代理在启动会话时注入，worker 以最后一条回复结束回合（pi 后端先 worker_task_done(round_done) 交回队列、再发最后一条回复），进程由主代理侧机制结束后退出；不存在空闲 worker 等任务。";
 }
 
 export function getNcodePrompts(profileOverride?: string): NcodePromptBundle {

@@ -1,6 +1,6 @@
 {
   "providers": {
-    "deepseek-gateway": {
+    "deepseek": {
       "name": "DeepSeek",
       "baseUrl": "__BASE_URL__",
       "api": "openai-completions",

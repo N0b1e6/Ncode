@@ -14,6 +14,7 @@
 
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { projectDir } from "./config.ts";
 import {
 	enforceScopeRedLines,
 	readScopeLive,
@@ -40,7 +41,6 @@ export interface DashAssetRow {
 	round: number;
 	worker: string;
 	elapsed_min: number | null;
-	remaining_min: number | null;
 	findings: number;
 	priority: number;
 }
@@ -572,10 +572,7 @@ function renderViews() {
 
 function fmtMinutes(row) {
   if (row.elapsed_min == null) return "—";
-  var t = row.elapsed_min + "m";
-  if (row.remaining_min == null) return t;
-  if (row.remaining_min <= 0) return "<span class='time over'>" + t + " / 超 " + Math.abs(row.remaining_min) + "m</span>";
-  return "<span class='time'>" + t + " / 剩 " + row.remaining_min + "m</span>";
+  return row.elapsed_min + "m";
 }
 
 function renderSummary(d) {
@@ -1041,7 +1038,7 @@ export function startWebUI(notify?: (msg: string) => void, onMain?: (text: strin
 					return;
 				}
 				if (req.method === "GET" && req.url === "/api/scope") {
-					const dir = process.cwd();
+					const dir = projectDir();
 					const file = scopeFilePath(dir);
 					let raw = "";
 					let exists = true;
@@ -1123,7 +1120,7 @@ export function startWebUI(notify?: (msg: string) => void, onMain?: (text: strin
 						return;
 					}
 					const raw = String(parsedBody.raw ?? "");
-					const dir = process.cwd();
+					const dir = projectDir();
 					const prev = readScopeLive(dir);
 					let next: ScopeConfigLike;
 					try {

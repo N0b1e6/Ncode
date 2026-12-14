@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Type } from "@sinclair/typebox";
-import type { NcodeConfig } from "../config.ts";
+import { type NcodeConfig, projectDir } from "../config.ts";
 import { resolveKnowledgeDirs, resolveKnowledgeRoots } from "../knowledge.ts";
 import type { ToolDefinition } from "../pi-types.ts";
 
@@ -32,7 +32,7 @@ function resolveRg(): string | null {
 	const name = process.platform === "win32" ? "rg.exe" : "rg";
 	const candidates = [
 		process.env.NCODE_RG,
-		join(process.cwd(), "tools", "sidecar", name),
+		join(projectDir(), "tools", "sidecar", name),
 		join(dirname(process.execPath), "tools", "sidecar", name),
 		join(dirname(process.execPath), name),
 	].filter((p): p is string => Boolean(p));

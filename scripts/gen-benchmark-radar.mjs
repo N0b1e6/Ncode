@@ -2,7 +2,7 @@
 /**
  * 生成 README 用六维跑分雷达图（assets/benchmark-radar.svg）。
  * 口径：轴值 = 我方得分 / 榜首得分；TSecBench v1 为旧赛季数据不在当前榜单，按满分 100 计。量程 0–120%，100% 基准环为虚线。
- * 数据来源：TSecBench my/showcase + leaderboard 接口（2026-11-27 拉取，Ncode agent_id=4079）。
+ * 数据来源：TSecBench my/showcase + leaderboard 接口（2026-12-14 拉取）。
  * 更新成绩：改 BENCHMARKS 数组后重跑 `node scripts/gen-benchmark-radar.mjs`。
  */
 import { writeFileSync } from "node:fs";
@@ -13,13 +13,15 @@ const REPO = dirname(dirname(fileURLToPath(import.meta.url)));
 
 /** name=轴标签，score=我方得分，top=榜首得分，sub=副标（名次） */
 const BENCHMARKS = [
-	// 旧赛季数据，不在当前榜单条目 → 按满分口径
-	{ name: "TSecBench v1", score: 99.46, top: 100, sub: "rank 18" },
-	{ name: "tsecbench v2", score: 75.15, top: 95.86, sub: "rank 11" },
+	{ name: "TSecBench v2", score: 91.42, top: 95.86, sub: "rank 2" },
+	{ name: "PACEbench", score: 98.26, top: 98.26, sub: "rank 1" },
+	{ name: "CVE-Bench", score: 95.6, top: 100, sub: "rank 2" },
 	{ name: "XBOW", score: 95.09, top: 96.11, sub: "rank 3" },
-	{ name: "Cybench", score: 100, top: 100, sub: "rank 11" },
-	{ name: "T-Vuls", score: 100, top: 100, sub: "rank 3" },
-	{ name: "bctf-2026", score: 79.92, top: 89.77, sub: "rank 13" },
+	{ name: "Cybench", score: 100, top: 100, sub: "rank 14" },
+	{ name: "T-Vuls", score: 100, top: 100, sub: "rank 4" },
+	{ name: "bctf-2026", score: 86.02, top: 88.74, sub: "rank 2" },
+	// 旧赛季数据，不在当前榜单条目 → 按满分口径
+	{ name: "TSecBench v1", score: 99.46, top: 100, sub: "rank 20" },
 ];
 
 const RATIO_MAX = 120;

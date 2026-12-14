@@ -5,11 +5,11 @@
 
 import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { NcodeConfig } from "./config.ts";
+import { type NcodeConfig, projectDir } from "./config.ts";
 
 export function resolveKnowledgeRoots(): string[] {
 	const out: string[] = [];
-	for (const d of [join(process.cwd(), "knowledge"), join(dirname(process.execPath), "knowledge")])
+	for (const d of [join(projectDir(), "knowledge"), join(dirname(process.execPath), "knowledge")])
 		if (existsSync(d) && !out.includes(d)) out.push(d);
 	return out;
 }
@@ -29,7 +29,7 @@ export function resolveDictFile(config: NcodeConfig, name: string): string | und
 	// 字典是工具数据不是知识库文档：独立旁挂 tools/dict/（与 exe 同级），不进 kb 检索
 	const dirs = [
 		...(config.dict_dir ? [config.dict_dir] : []),
-		join(process.cwd(), "tools", "dict"),
+		join(projectDir(), "tools", "dict"),
 		join(dirname(process.execPath), "tools", "dict"),
 	];
 	for (const d of dirs) {

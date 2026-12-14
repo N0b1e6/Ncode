@@ -5,14 +5,57 @@
  * 一资产一 brief；worker 只能读写当前 running 任务资产。
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { join } from "node:path";
 import { Type } from "typebox";
+import { projectDir } from "../config.ts";
 import type { ToolDefinition } from "../pi-types.ts";
 import type { Store } from "../store.ts";
 import { isWorkerMode, resolveWorkerAsset, workerId } from "../worker-scope.ts";
 
 export const BRIEF_DIR = "ncode-briefs";
+
+/** 跨进程写锁 + 原子发布：O_EXCL 锁文件（>10s 视为陈旧可回收），tmp 写完 rename 原子替换。
+ *  拿锁最坏忙等 5×50ms——超时降级为无锁原子写：最坏丢一次并发追加，不阻塞 worker。 */
+function withBriefLock<T>(path: string, fn: () => T): T {
+	mkdirSync(dirname(path), { recursive: true });
+	const lock = `${path}.lock`;
+	let fd: number | null = null;
+	for (let i = 0; i < 5 && fd === null; i++) {
+		try {
+			fd = openSync(lock, "wx");
+		} catch {
+			try {
+				if (Date.now() - statSync(lock).mtimeMs > 10_000) unlinkSync(lock);
+			} catch {
+				/* 锁已被他人清理 */
+			}
+			const end = Date.now() + 50;
+			while (Date.now() < end) {
+				/* 同步工具上下文无可 await，50ms 忙等上限 */
+			}
+		}
+	}
+	try {
+		return fn();
+	} finally {
+		if (fd !== null) {
+			closeSync(fd);
+			try {
+				unlinkSync(lock);
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+}
+
+function atomicWrite(path: string, content: string): void {
+	const tmp = `${path}.tmp.${process.pid}`;
+	writeFileSync(tmp, content, "utf8");
+	renameSync(tmp, path);
+}
 
 export function briefPath(cwd: string, assetId: number): string {
 	return join(cwd, BRIEF_DIR, `asset-${assetId}.md`);
@@ -30,9 +73,11 @@ export function readBriefText(cwd: string, assetId: number): string | null {
 /** 追加一段到 brief（主代理派发时写教练指令用；不覆盖已有过程） */
 export function appendBriefText(cwd: string, assetId: number, content: string): void {
 	const entry = `${content.trim()}\n`;
-	mkdirSync(join(cwd, BRIEF_DIR), { recursive: true });
-	const prev = readBriefText(cwd, assetId) ?? "";
-	writeFileSync(briefPath(cwd, assetId), `${prev}${prev && !prev.endsWith("\n") ? "\n" : ""}${entry}`, "utf8");
+	const path = briefPath(cwd, assetId);
+	withBriefLock(path, () => {
+		const prev = readBriefText(cwd, assetId) ?? "";
+		atomicWrite(path, `${prev}${prev && !prev.endsWith("\n") ? "\n" : ""}${entry}`);
+	});
 }
 
 /** 列出全部 brief：路径 + 大小 + 首个标题行 */
@@ -84,20 +129,22 @@ export function makeBriefTools(deps: { store: Store }): ToolDefinition[] {
 				}
 				const content = String(params.content ?? "").trim();
 				if (!content) return { content: [{ type: "text", text: "content 为空" }], details: {}, isError: true };
-				const path = briefPath(process.cwd(), assetId);
-				mkdirSync(join(process.cwd(), BRIEF_DIR), { recursive: true });
+				const path = briefPath(projectDir(), assetId);
+				mkdirSync(join(projectDir(), BRIEF_DIR), { recursive: true });
 				let entry: string;
 				if (params.mode === "replace") {
 					entry = `${content}\n`;
-					writeFileSync(path, entry, "utf8");
+					withBriefLock(path, () => atomicWrite(path, entry));
 				} else {
 					// append 带作者戳：同资产多 worker 并行时区分谁写的（replace 是整篇重写不加）
 					const wid = workerId();
 					const stamp = new Date().toTimeString().slice(0, 5);
 					const who = wid ? `worker ${wid}` : "main";
 					entry = `**[${who} ${stamp}]**\n${content}\n`;
-					const prev = readBriefText(process.cwd(), assetId) ?? "";
-					writeFileSync(path, `${prev}${prev && !prev.endsWith("\n") ? "\n" : ""}${entry}`, "utf8");
+					withBriefLock(path, () => {
+						const prev = readBriefText(projectDir(), assetId) ?? "";
+						atomicWrite(path, `${prev}${prev && !prev.endsWith("\n") ? "\n" : ""}${entry}`);
+					});
 				}
 				return {
 					content: [
@@ -143,7 +190,7 @@ export function makeBriefTools(deps: { store: Store }): ToolDefinition[] {
 					if (wanted.length === 0 && scope.assetId) wanted.push(scope.assetId);
 				}
 				if (wanted.length === 0) {
-					const all = listBriefs(process.cwd());
+					const all = listBriefs(projectDir());
 					const text =
 						all.map((b) => `${b.file}（${b.bytes}B）${b.title ? ` — ${b.title}` : ""}`).join("\n") ||
 						"暂无 brief（ncode-briefs/ 为空）";
@@ -151,7 +198,7 @@ export function makeBriefTools(deps: { store: Store }): ToolDefinition[] {
 				}
 				const parts: string[] = [];
 				for (const id of wanted) {
-					const text = readBriefText(process.cwd(), id);
+					const text = readBriefText(projectDir(), id);
 					parts.push(
 						text === null
 							? `asset-${id}：无 brief`

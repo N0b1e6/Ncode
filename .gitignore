@@ -8,6 +8,7 @@ __pycache__/
 # 运行时留痕/审计日志（ncode tool_result 全量记录）
 ncode-log/
 ncode-briefs/
+ncode-workspaces/
 ncode.db
 ncode.db-shm
 ncode.db-wal
@@ -21,7 +22,9 @@ bin/agent/models-store.json
 
 # 托管镜像构建产物
 docker/_context/
+docker/_context_data/
 ncode-agent.tar.gz
+ncode-agent-*.tar.gz
 
 # 项目级配置（密钥，勿提交；模板见 ncode.config.example.json）
 /ncode.config.json

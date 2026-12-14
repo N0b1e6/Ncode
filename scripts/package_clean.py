@@ -227,6 +227,7 @@ def agent_files(staging):
     os.makedirs(agent_dir)
     copy_to(os.path.join(DEPLOY, "agent", "models.json"), agent_dir, "models.json")
     copy_to(os.path.join(DEPLOY, "agent", "settings.json"), agent_dir, "settings.json")
+    copy_to(os.path.join(DEPLOY, "agent", "APPEND_SYSTEM.md"), agent_dir, "APPEND_SYSTEM.md")
 
 
 def vendor_pi_goal(staging, pi_bin):

@@ -1,23 +1,45 @@
 #!/usr/bin/env python3
 """组装托管模式镜像构建上下文；默认只构建镜像，验收通过后才导出。
 
-用法：python scripts/build_hosted_image.py [--no-build | --save] [--backend=claude|pi] [--tag=rpc-spawn]
+用法：python scripts/build_hosted_image.py [--no-build | --save] [--backend=claude|pi] [--tag=rpc-spawn] [--no-squash] [--rebuild-data]
   默认：组装 docker/_context/ → docker build -t ncode-agent-<backend>:<tag>（验收前不导出）
-  --save：仅对已存在的镜像执行 docker save | gzip → ncode-agent-<backend>[-<tag>].tar.gz
+  --save：仅对已存在的镜像执行 docker save | gzip -1 → ncode-agent-<backend>[-<tag>].tar.gz
   --no-build：只组装 docker/_context/，不构建、不导出
-  --backend 只影响产物命名与镜像 env NCODE_DEFAULT_WORKER_BACKEND（供人工核对）；侧车/镜像内容两版一致，
-  默认后端由 docker/settings.json 的 workers.backend 决定（打 pi 版前先把它改成 "pi"）。
+  --no-squash：跳过 export/import 压层（迭代验证用，镜像大 ~8GB 但功能等价；省 ~10-15min）
+  --rebuild-data：强制重建 ncode-data:latest（knowledge/tools/skills/PostgreSQL 大层；仅在知识库或工具变更时需要）
+  --backend 决定镜像内 ncode.config.json 的 workers.backend 与镜像 env NCODE_DEFAULT_WORKER_BACKEND；
+  侧车/镜像内容两版一致。
 
 镜像内不包含：API key（env 注入）、ncode.db/ncode-briefs（任务过程状态）、平台下发的任务数据。
 """
 
+import json
 import os
 import shutil
 import subprocess
+import time
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAGE = os.path.join(REPO, "docker", "_context")
+STAGE_DATA = os.path.join(REPO, "docker", "_context_data")
+
+
+def sync_tree(src, dst):
+    """增量镜像同步目录：Windows 用 robocopy /MIR（原生快），其它平台退回全量拷贝。"""
+    os.makedirs(dst, exist_ok=True)
+    if os.name == "nt":
+        rc = subprocess.run(["robocopy", src, dst, "/MIR", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"],
+                            capture_output=True).returncode
+        if rc >= 8:
+            sys.exit("robocopy failed(%d): %s -> %s" % (rc, src, dst))
+    else:
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(src, dst)
+
+
+def image_exists(tag):
+    return subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode == 0
 
 
 def _pi_root():
@@ -32,8 +54,6 @@ def _pi_root():
 PI_ROOT = _pi_root()
 PI_SRC = os.path.join(PI_ROOT, "packages", "coding-agent", "binaries", "linux-x64", "pi")
 BIN = os.path.join(REPO, "bin")
-
-KNOWLEDGE = os.path.join(REPO, "knowledge")
 TOOLS = os.path.join(REPO, "tools")
 
 
@@ -45,7 +65,7 @@ def save_image(image, backend, image_tag):
     out = os.path.join(REPO, out_name)
     save = subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE)
     with open(out, "wb") as f:
-        gz = subprocess.Popen(["gzip", "-c"], stdin=save.stdout, stdout=f)
+        gz = subprocess.Popen(["gzip", "-1", "-c"], stdin=save.stdout, stdout=f)
         gz.wait()
     save.wait()
     if save.returncode != 0:
@@ -55,11 +75,13 @@ def save_image(image, backend, image_tag):
 
 def main():
     build = "--no-build" not in sys.argv
-    # --backend 只管命名与 env 标注；镜像内容两版一致（侧车都在），默认后端看 docker/settings.json
+    # --backend 决定 ncode.config.json 与镜像 env；镜像内容两版一致（侧车都在）
     backend = "claude"
     image_tag = "latest"
     args = sys.argv[1:]
     save = "--save" in args
+    no_squash = "--no-squash" in args
+    rebuild_data = "--rebuild-data" in args
     for i, arg in enumerate(args, 1):
         if arg.startswith("--backend="):
             backend = arg.split("=", 1)[1].strip() or backend
@@ -73,12 +95,6 @@ def main():
     if save:
         save_image(image, backend, image_tag)
         return
-    missing = [p for p in (KNOWLEDGE, TOOLS) if not os.path.isdir(p)]
-    if missing:
-        sys.exit(
-            "缺少发行资产: %s；见 README「发行资产与目录结构」，把资产解压到 knowledge/、tools/"
-            % ", ".join(missing)
-        )
     if os.path.exists(STAGE):
         shutil.rmtree(STAGE)
     os.makedirs(os.path.join(STAGE, "agent"))
@@ -113,19 +129,67 @@ def main():
                         "-f", os.path.join(REPO, "docker", "Dockerfile.base"), STAGE], check=True)
         shutil.rmtree(os.path.join(STAGE, "php-static"))
         os.remove(os.path.join(STAGE, "jdk8.tar.gz"))
+
+    # 数据基镜像：knowledge/tools/skills/PostgreSQL 只在 --rebuild-data 或缺失时重建
+    if rebuild_data or not image_exists("ncode-data:latest"):
+        os.makedirs(STAGE_DATA, exist_ok=True)
+        sync_tree(os.path.join(REPO, "knowledge"), os.path.join(STAGE_DATA, "knowledge"))
+        sync_tree(TOOLS, os.path.join(STAGE_DATA, "tools"))
+        os.makedirs(os.path.join(STAGE_DATA, ".claude"), exist_ok=True)
+        sync_tree(os.path.join(BIN, "claude-skills"), os.path.join(STAGE_DATA, ".claude", "skills"))
+        sync_tree(os.path.join(REPO, "docker", "postgres"), os.path.join(STAGE_DATA, "postgres"))
+        print("building ncode-data:latest (knowledge/tools 大层，仅在知识库或工具变更时重建)…", flush=True)
+        subprocess.run(["docker", "build", "-t", "ncode-data:latest",
+                        "-f", os.path.join(REPO, "docker", "Dockerfile.data"), STAGE_DATA], check=True)
+
     shutil.copytree(os.path.join(REPO, "prompts"), os.path.join(STAGE, "prompts"))
-    # 预编译旧版 PostgreSQL（zonky maven 产物，仿 jdk8 入仓）；应用镜像解包到 /opt/pg96、/opt/pg12
-    shutil.copytree(os.path.join(REPO, "docker", "postgres"), os.path.join(STAGE, "postgres"))
     shutil.copy2(os.path.join(REPO, "docker", "platform_prompt.md"), os.path.join(STAGE, "platform_prompt.md"))
-    shutil.copy2(os.path.join(REPO, "docker", "models.json.tmpl"), os.path.join(STAGE, "agent", "models.json.tmpl"))
+    shutil.copy2(os.path.join(BIN, "agent", "models.json"), os.path.join(STAGE, "agent", "models.json.tmpl"))
     shutil.copy2(os.path.join(BIN, "AGENTS.md"), os.path.join(STAGE, "AGENTS.md"))
     shutil.copy2(os.path.join(BIN, "AGENTS-worker.md"), os.path.join(STAGE, "AGENTS-worker.md"))
     shutil.copy2(os.path.join(BIN, "scope.json"), os.path.join(STAGE, "scope.json"))
+    # 构建可追溯清单：pi 二进制 + 关键提示词 sha256（产物↔源码对应，entrypoint 启动时打印摘要）
+    import hashlib as _hl
+    def _sha(path):
+        with open(path, "rb") as fh:
+            return _hl.sha256(fh.read()).hexdigest()[:12]
+    _pi_bin = os.path.join(PI_ROOT, "packages", "coding-agent", "binaries", "linux-x64", "pi")
+    try:
+        _rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=REPO)
+        _st = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=REPO)
+        if _rev.returncode == 0 and _rev.stdout.strip() and _st.returncode == 0:
+            _git_rev = _rev.stdout.strip()
+            _dirty = "dirty" if _st.stdout.strip() else "clean"
+        else:
+            _git_rev, _dirty = "unknown", "unknown"
+    except Exception:
+        _git_rev, _dirty = "unknown", "unknown"
+    _manifest_lines = [
+        "built=%s" % time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "git_rev=%s(%s)" % (_git_rev, _dirty),
+        "backend=%s" % backend,
+        "pi_sha256=%s" % _sha(_pi_bin),
+        "append_system_sha256=%s" % _sha(os.path.join(BIN, "agent", "APPEND_SYSTEM.md")),
+        "agents_sha256=%s" % _sha(os.path.join(BIN, "AGENTS.md")),
+        "agents_worker_sha256=%s" % _sha(os.path.join(BIN, "AGENTS-worker.md")),
+        "platform_prompt_sha256=%s" % _sha(os.path.join(REPO, "docker", "platform_prompt.md")),
+        "tools_ref_sha256=%s" % _sha(os.path.join(REPO, "prompts", "reference", "tools.md")),
+        "main_prompt_sha256=%s" % _sha(os.path.join(REPO, "prompts", "benchmark", "main.md")),
+        "worker_prompt_sha256=%s" % _sha(os.path.join(REPO, "prompts", "benchmark", "worker.md")),
+    ]
+    with open(os.path.join(STAGE, "BUILD-INFO"), "w", encoding="utf-8") as fh:
+        fh.write(chr(10).join(_manifest_lines) + chr(10))
     # settings.json 不含密钥，直接进镜像；models.json 由 entrypoint 从模板+env 生成；本地凭据文件不进镜像
-    shutil.copy2(os.path.join(REPO, "docker", "settings.json"), os.path.join(STAGE, "agent", "settings.json"))
-    shutil.copytree(KNOWLEDGE, os.path.join(STAGE, "knowledge"))
-    shutil.copytree(os.path.join(BIN, "claude-skills"), os.path.join(STAGE, ".claude", "skills"))
-    shutil.copytree(TOOLS, os.path.join(STAGE, "tools"))
+    shutil.copy2(os.path.join(BIN, "agent", "settings.json"), os.path.join(STAGE, "agent", "settings.json"))
+    shutil.copy2(os.path.join(BIN, "agent", "APPEND_SYSTEM.md"), os.path.join(STAGE, "agent", "APPEND_SYSTEM.md"))
+    # 物化扩展目录（pi-web-search 等，fork 加载器只扫 agent/extensions/）
+    ext_src = os.path.join(BIN, "agent", "extensions")
+    if os.path.isdir(ext_src):
+        shutil.copytree(ext_src, os.path.join(STAGE, "agent", "extensions"))
+    # Ncode 侧唯一配置：worker 后端随镜像固化；pi 的 settings/models 只作为运行时文件
+    with open(os.path.join(STAGE, "ncode.config.json"), "w", encoding="utf-8") as f:
+        json.dump({"workers": {"backend": backend}}, f, ensure_ascii=False, indent=2)
+        f.write("\n")
 
     # 物化 pi-goal 到 agent/extensions（fork 加载器只认 extensions/ 目录）
     sys.path.insert(0, os.path.join(REPO, "scripts"))
@@ -141,6 +205,10 @@ def main():
         print("context ready:", STAGE)
         return
     subprocess.run(["docker", "build", "-t", image, STAGE], check=True)
+    if no_squash:
+        print("image ready (no-squash):", image)
+        print("验收通过后运行: python3 scripts/build_hosted_image.py --tag=%s --save" % image_tag)
+        return
     # 压成单层镜像：purge 掉的包在分层镜像里仍占底层空间（白洞），squash 后体积大幅下降
     subprocess.run(["docker", "rm", "-f", "ncode-squash"], capture_output=True)
     subprocess.run(["docker", "create", "--name", "ncode-squash", "--entrypoint", "/bin/true",

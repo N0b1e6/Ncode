@@ -5,6 +5,7 @@
  */
 
 import type { SessionBeforeCompactResult } from "./pi-types.ts";
+import { projectDir } from "./config.ts";
 import type { Store } from "./store.ts";
 import { listBriefs, readBriefText } from "./tools/brief.ts";
 import { workerId } from "./worker-scope.ts";
@@ -96,7 +97,7 @@ export function makeCompactHandler(deps: CompactCheckpointDeps) {
 				"",
 			);
 		}
-		const briefs = listBriefs(process.cwd());
+		const briefs = listBriefs(projectDir());
 		if (briefs.length > 0) {
 			lines.push(
 				"## 测试过程 brief（ncode-briefs/，brief_read 可读全文）",
@@ -106,7 +107,7 @@ export function makeCompactHandler(deps: CompactCheckpointDeps) {
 		}
 		lines.push(
 			"## 下一步",
-			"1. `subagent_status` 看 worker 当前资产/队列/摘要；2. `assets_query` 拿回带任务归属的资产清单，对照上面的未解资产逐项确认下一步（续派/换面/确认不可用），不要静默放弃；3. 未派发资产用 `worker_next` 领取并按任务说明准备入口，再用 `subagent_dispatch` 启动一次性 worker（一任务一 worker）；4. 续派让位收尾/failed 资产用原 asset_id（`worker_next(asset_id)`），并在任务单或 `brief_write` 写清已验证事实（照抄 brief）；worker 开工会看到上一次 summary 与事实区；5. 轮询用 `subagent_wait(wait_s:60)`，不要 bash sleep；6. 主代理是全局调度员+教练员：每次 wait 返回后按 subagent_status 的 elapsed/findings/remaining 与 findings_query 巡检——前 30 分钟只巡检不介入（不发指令、不让位；无响应/挂死仍可 kill）；30 分钟后教练介入，无新增 findings 的 worker 用 subagent_send 给具体下一步；45 分钟后仍无重大进展可查 hint；60 分钟默认解题时间：无新进展时协商让位（先落库、close 容器，再用最后一条回复收尾，资产回待领，下一轮第 2 次起换面）；接近到时有突破或长任务在跑，与 worker 协商额外时长；多与 worker 协商进度与时间；无响应/挂死用 subagent_kill；工具层超时只约束单次调用；漏洞结论与已试路径以 findings 为准，测试过程 brief_read 通读；新一轮结论性进展继续 findings_add(kind=fact/vector) + brief_write 落盘。",
+			"1. `subagent_status` 看 worker 当前资产/队列/摘要；2. `assets_query` 拿回带任务归属的资产清单，对照上面的未解资产逐项确认下一步（续派/换面/确认不可用），不要静默放弃；3. 未派发资产用 `worker_next` 领取并按任务说明准备入口，再用 `subagent_dispatch` 启动一次性 worker（一任务一 worker）；4. 续派让位收尾/failed 资产用原 asset_id（`worker_next(asset_id)`），并在任务单或 `brief_write` 写清已验证事实（照抄 brief）；worker 开工会看到上一次 summary 与事实区；5. 轮询用 `subagent_wait(wait_s:60)`，不要 bash sleep；6. 主代理是全局调度员+教练员：每次 wait 返回后按 subagent_status 的 elapsed、tool_calls/当前预算、findings 与 findings_query 巡检——预算前半段只巡检不介入（不发指令、不让位；无响应/挂死仍可 kill）；预算过半 findings 无新增 → subagent_send 只传已验证事实与约束变化（禁止解题指导、下一步指令与程序性提醒）；预算 3/4 仍无重大进展可查 hint；预算机制以任务单注入为准（收尾步骤按 AGENTS-worker 收尾纪律执行）；无响应/挂死用 subagent_kill；工具层超时只约束单次调用；漏洞结论与已试路径以 findings 为准，测试过程 brief_read 通读；新一轮结论性进展继续 findings_add(kind=fact/vector) + brief_write 落盘。",
 			"",
 			`（对话细节已压缩；本检查点由 db 实时数据生成，可信。）`,
 		);
@@ -136,7 +137,7 @@ export function makeWorkerCompactHandler(deps: CompactCheckpointDeps) {
 			assetId: task.asset_id,
 			limit: 20,
 		}) as Record<string, unknown>[];
-		const brief = readBriefText(process.cwd(), task.asset_id);
+		const brief = readBriefText(projectDir(), task.asset_id);
 		const lines: string[] = [
 			"# Ncode worker 进度检查点（当前资产，确定性生成自 ncode.db/brief，非对话摘要）",
 			"",
@@ -160,11 +161,11 @@ export function makeWorkerCompactHandler(deps: CompactCheckpointDeps) {
 						.join("\n")
 				: "（无）",
 			"",
-			"## brief（当前资产过程，最多 12000 字符）",
-			brief ? `${brief.slice(0, 12_000)}${brief.length > 12_000 ? "\n...[截断]" : ""}` : "（无）",
+			"## brief（当前资产过程，最多 12000 字符，超长时保留结尾——最近交接在尾部）",
+			brief ? `${brief.length > 12_000 ? "...[头部截断]\n" + brief.slice(-12_000) : brief}` : "（无）",
 			"",
 			"## 下一步",
-			"1. 继续当前资产，不要 worker_next 领取新资产；2. 教练发送的已验证事实与约束变化优先对齐，已验证失败的尝试不重复原样重试，可以用新思路尝试；3. 默认解题时间 60 分钟：接近到时有突破或长任务在跑，向主代理申请额外时长；到期无新进展按协商让位——先 findings_add/brief_write 落库，再 close 自己资产的容器，然后用最后一条回复收尾；收到让位/保存指令同样处理；第 2 次起换面换容器；工具层超时只约束单次调用；4. 结论先 findings_add/brief_write 落库；5. 结束用最后一条回复，写清已打/未达/下一步；6. 需要历史用 findings_query/brief_read。",
+			"1. 继续当前资产，不要 worker_next 领取新资产；2. 教练发送的已验证事实与约束变化优先对齐，已验证失败的尝试不重复原样重试，可以用新思路尝试；3. 每轮工具调用预算以任务单注入为准（机制语义与收尾流程见全局约定 §4 与 AGENTS-worker 收尾纪律，含同资产多 worker 的关容器例外与 pi 后端先 worker_task_done 再最后回复的顺序）；下一轮在同一工作区 resume 本会话；第 2 次起换面换容器；工具层超时只约束单次调用；4. 需要历史用 findings_query/brief_read。",
 			"",
 			"（对话细节已压缩；本检查点只含当前 worker 当前资产，不含全局资产/其他 worker。）",
 		];

@@ -71,7 +71,7 @@ test("扩展注册全部工具 + 门禁按 scope 拦截", async () => {
 		const promptEvent = { type: "before_agent_start", systemPromptOptions: {} } as never;
 		await byEvent.get("before_agent_start")!(promptEvent, {});
 		const opts = (promptEvent as { systemPromptOptions: { customPrompt?: string } }).systemPromptOptions;
-		assert.match(opts.customPrompt ?? "", /授权渗透测试执行者/);
+		assert.match(opts.customPrompt ?? "", /授权(实战|测评)?渗透.*(执行者|调度员)/);
 
 		const gate = byEvent.get("tool_call")!;
 

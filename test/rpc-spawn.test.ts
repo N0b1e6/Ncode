@@ -9,8 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { NcodeConfig } from "../extension/config.ts";
-import { dispatchPreamble, makeSubagentTools, type SubagentDeps } from "../extension/tools/subagent.ts";
+import { dispatchPreamble, effectiveThinkingForTask, makeSubagentTools, type SubagentDeps } from "../extension/tools/subagent.ts";
 import { claimLines } from "../extension/tools/worker-tasks.ts";
+import { toolWrapUpMessage } from "../extension/tool-budget.ts";
 import { Store, type WorkerTaskWithAsset } from "../extension/store.ts";
 import type { ToolDefinition } from "../extension/pi-types.ts";
 
@@ -181,10 +182,57 @@ test("dispatchPreamble：任务单不注入 todo/Workflow 前导，claude 以最
 	assert.doesNotMatch(claude, /Workflow 编排/);
 	assert.match(claude, /最后一条回复/);
 	assert.match(claude, /任务单正文/);
+	assert.match(claude, /50000\+ POC 知识库/);
+	assert.match(claude, /唯一捷径/);
+	assert.match(claude, /命中即秒解/);
+	assert.match(claude, /全部 POC 尝试失败/);
+	assert.match(claude, /ncode-kb/);
 	const pi = dispatchPreamble(task, "任务单正文", "pi");
 	assert.doesNotMatch(pi, /ToolSearch/);
 	assert.doesNotMatch(pi, /Workflow 编排/);
 	assert.match(pi, /任务单正文/);
+	assert.match(pi, /50000\+ POC 知识库/);
+	assert.match(pi, /唯一捷径/);
+	assert.match(pi, /命中即秒解/);
+	assert.match(pi, /全部 POC 尝试失败/);
+	assert.match(pi, /kb_query/);
 	assert.doesNotMatch(claimLines(task, "claude").join("\n"), /worker_task_done/);
 	assert.match(claimLines(task, "pi").join("\n"), /worker_task_done/);
+});
+
+test("调度档位：仅 medium/max 且缺省 max，首轮 hard/多 flag 强制 max", () => {
+	const base = { id: 1, asset_id: 2, run_id: 3, round: 1 } as WorkerTaskWithAsset;
+
+	assert.deepEqual(
+		effectiveThinkingForTask({ ...base, difficulty: "hard", flag_count: 1 } as WorkerTaskWithAsset, "medium"),
+		{ thinking: "max", reason: "首轮 hard/多 flag 题强制 max" },
+	);
+	assert.equal(
+		effectiveThinkingForTask({ ...base, difficulty: "easy", flag_count: 3 } as WorkerTaskWithAsset).thinking,
+		"max",
+	);
+	// 缺省 max：显式 medium 才降档；未知档位归一为 max
+	assert.equal(
+		effectiveThinkingForTask({ ...base, difficulty: "hard", flag_count: 1, round: 2 } as WorkerTaskWithAsset, "high")
+			.thinking,
+		"max",
+	);
+	assert.equal(effectiveThinkingForTask(base).thinking, "max");
+	assert.equal(effectiveThinkingForTask(base, "low").thinking, "max");
+	assert.equal(effectiveThinkingForTask(base, "xhigh").thinking, "max");
+	assert.equal(effectiveThinkingForTask(base, "max").thinking, "max");
+
+	const medium = dispatchPreamble(base, "任务单正文", "claude", "medium");
+	assert.match(medium, /调度档位 thinking=medium（仅 medium\/max）/);
+	assert.match(medium, /工具调用预算：每轮 200 次/);
+	assert.match(medium, /第 210 次强制关闭/);
+	assert.doesNotMatch(medium, /解题时限/);
+	const max = dispatchPreamble(base, "任务单正文", "pi", "max");
+	assert.match(max, /调度档位 thinking=max/);
+	assert.match(max, /工作区 resume/);
+
+	assert.match(toolWrapUpMessage("pi"), /findings_add\/brief_write/);
+	assert.match(toolWrapUpMessage("pi"), /worker_task_done/);
+	assert.match(toolWrapUpMessage("claude"), /ncode-memory/);
+	assert.match(toolWrapUpMessage("claude"), /最后一条回复/);
 });

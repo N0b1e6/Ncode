@@ -6,7 +6,7 @@
 
 import type { ExtensionFactory, InlineExtension } from "../../core/extensions/types.ts";
 import { makeCompactHandler, makeWorkerCompactHandler } from "./compact.ts";
-import { loadConfig } from "./config.ts";
+import { loadConfig, projectDir } from "./config.ts";
 import { makeGateHandler } from "./gate.ts";
 import { makeJobsStatusTool, withAsyncJobs } from "./jobs.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolResultEvent } from "./pi-types.ts";
@@ -74,12 +74,12 @@ export function ncodeFactory(pi: ExtensionAPI): void {
 	const config = loadConfig();
 	// scope 实时读取：gate/http/recon 每次判定都拿最新 scope.json（mtime 缓存解析，损坏回退 last-good）。
 	// 主代理、worker、嵌套子代理共用该语义——文件一改（WebUI/手工编辑），下一次判定立即生效。
-	const scope = liveScope(process.cwd());
+	const scope = liveScope(projectDir());
 
 	// 惰性建库：首次用到 ncode 工具/门禁才在项目文件夹生成 ncode.db
 	let storeInstance: Store | undefined;
 	const getStore = (): Store => {
-		if (!storeInstance) storeInstance = new Store(process.cwd());
+		if (!storeInstance) storeInstance = new Store(projectDir());
 		return storeInstance;
 	};
 	// 注册期不触发建库：deps 需要实例，用 Proxy 转发到首次访问时的真实 Store
@@ -162,7 +162,6 @@ export function ncodeFactory(pi: ExtensionAPI): void {
 					round: Number(a.spawn_count ?? 0),
 					worker: running?.worker_id ?? "",
 					elapsed_min: elapsed,
-					remaining_min: elapsed == null ? null : Math.max(0, 60 - elapsed),
 					findings: storeProxy.countFindingsForAsset(id),
 					priority: Number(a.priority ?? 0),
 				};

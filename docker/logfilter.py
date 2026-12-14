@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """把 pi --mode json 的事件流压成可读运行日志，供 docker logs 实时查看。"""
 import json
+import os
 import sys
 import time
 
@@ -9,6 +10,8 @@ if hasattr(sys.stdin, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 TEXT_LIMIT = 240
+# 探针静默模式：不打印 assistant / tool-error / raw 文本，避免把模型输出里的产品名带进运行日志
+QUIET = os.environ.get("LOGFILTER_QUIET", "") == "1"
 
 
 def snippet(value):
@@ -69,7 +72,8 @@ for raw in sys.stdin:
     try:
         event = json.loads(line)
     except ValueError:
-        emit("raw", snippet(line))
+        if not QUIET:
+            emit("raw", snippet(line))
         continue
     if not isinstance(event, dict):
         continue
@@ -91,7 +95,7 @@ for raw in sys.stdin:
         )
         if event.get("isError"):
             text = result_text(event.get("result"))
-            if text:
+            if text and not QUIET:
                 emit("tool-error", text)
     elif kind == "message_end":
         message = event.get("message")
@@ -103,7 +107,7 @@ for raw in sys.stdin:
         elif reason == "aborted":
             emit("warn", "assistant aborted")
         text = assistant_text(message)
-        if text:
+        if text and not QUIET:
             emit("assistant", text)
     elif kind == "auto_retry_start":
         emit(

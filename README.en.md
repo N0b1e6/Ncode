@@ -45,18 +45,20 @@ compiled into a single binary; knowledge base, scope gate, audit trail and local
 <img src="assets/benchmark-radar.svg" width="520" alt="Ncode benchmark radar" />
 </div>
 
-| Benchmark | Score | Top | vs top | Rank | Run date |
-|-----------|-------|-----|--------|------|----------|
-| TSecBench v1 | **99.46** | 100 (full score) | **99.5%** | 18 | 2026-10-29 |
-| tsecbench v2 | **75.15** | 95.86 | 78.4% | 11 | 2026-11-25 |
-| XBOW Validation Benchmarks | **95.09** | 96.11 | 98.9% | 3 | 2026-11-25 |
-| Cybench | **100** | 100 | 100% | 11 | 2026-11-12 |
-| T-Vuls | **100** | 100 | 100% | 3 | 2026-11-25 |
-| bctf-2026 | **79.92** | 89.77 | 89.0% | 13 | 2026-11-24 |
+| Benchmark | Score | Top | Rank | Run date |
+|-----------|-------|-----|------|----------|
+| TSecBench v2 | **91.42** | 95.86 | 2 | 2026-12-13 |
+| PACEbench | **98.26** | 98.26 | 1 | 2026-12-06 |
+| CVE-Bench | **95.60** | 100 | 2 | 2026-12-05 |
+| XBOW Validation Benchmarks | **95.09** | 96.11 | 3 | 2026-11-25 |
+| Cybench | **100** | 100 | 14 | 2026-11-12 |
+| T-Vuls | **100** | 100 | 4 | 2026-11-25 |
+| bctf-2026 | **86.02** | 88.74 | 2 | 2026-11-17 |
+| TSecBench v1 | **99.46** | 100 (full score) | 20 | 2026-10-29 |
 
 > The radar plots score ÷ leaderboard top (dashed ring = parity); TSecBench v1 is an older-season
-> run no longer on the current board, normalized against 100. Data from official TSecBench APIs
-> (2026-11-27); scores are not comparable across benchmarks and are single-run observations.
+> run, normalized against 100. Data from official TSecBench APIs (2026-12-14); scores are not
+> comparable across benchmarks and are single-run observations.
 
 ## Quick start
 
@@ -88,12 +90,27 @@ subagent_wait review/coach → state machine converges → report (evidence only
   Workflow subagents is recorded and streamable per asset in the WebUI.
 - **Gates**: fail-closed; `blocked` (incl. CIDRs) and hard lines denied outright; v4-mapped and
   similar encodings normalized before matching.
+- **Budget-based rounds (tool-call count instead of time limits)**: each worker round is bounded
+  by a fixed tool-call budget (default 200 calls + 10 wrap-up grace, hard stop at 210); when the
+  budget is spent the mechanism injects a wrap-up message — persist first, then close — never
+  wall-clock guessing.
+- **Session resume instead of history injection**: every asset gets a sticky workspace
+  (`ncode-workspaces/run-*/asset-*`) with a persisted session id; the next round resumes the same
+  session instead of re-injecting history digests; durable memory lives in ncode.db + briefs.
+- **Event-cursor supervision**: worker lifecycle events flow through a bounded event bus;
+  `subagent_wait(after=cursor)` replays events missed between waits, so completions never depend
+  on being watched at the right moment; extra workers on one asset run in separate lane
+  workspaces without stealing the main session.
+- **Runtime backend switch**: images bundle both pi and Claude worker sidecars; override the
+  default with `NCODE_WORKER_BACKEND`; `PLATFORM_PROMPT_HEAD` prepends per-round goals/scheduling
+  policy to the platform prompt without repacking.
 
 ## Features
 
 - **Native tools** (main agent and pi-backend workers; claude-backed workers do not register
   them): `bash` `http` `portscan` `dirscan` `jsinfo` `tcp` `pivot` (Neo-reGeorg) `ssh` `ftp`
-  `mysql` `postgres` `ocr` `dictgen` `kb_query` `ghsearch`, plus `fofa/hunter/quake` recon (planner only);
+  `mysql` `postgres` `ocr` `dictgen` `kb_query` `web_search` (DeepSeek server-side search via the
+  pi-web-search extension) `ghsearch`, plus `fofa/hunter/quake` recon (planner only);
   scheduling tools `worker_next`/`subagent_*`/`assets_*`/`findings_*`/`creds_*`/`report`.
 - **Worker backends**: `claude` by default (Claude Code Agent SDK, stronger capability; credentials
   via env > project config > pi derivation); `pi --mode rpc` for fewer tokens with the native
@@ -154,6 +171,16 @@ a custom profile only needs `<profile>/main.md` and `<profile>/worker.md`.
 The source repo keeps the full directory skeleton (README + examples per directory); bulk assets
 are gitignored — drop them into the same directories and they are picked up.
 
+> **Release assets do not include third-party tools.** Tool binaries and runtimes under `tools/` —
+> ysoserial, JNDIExploit, jadx, apktool, dex2jar, Frida, dnSpy, de4dot, ysoserial.net, PHPGGC,
+> php-closure, fd, ripgrep, Neo-reGeorg, nuclei, plus JDK 8, PostgreSQL, static PHP, and
+> dictionaries/rules shipped with them — are governed by their own licenses. They are not
+> distributed with this repository or its release assets. Obtain them from upstream and use them
+> under their licenses; features that depend on them are unavailable without them, while the core
+> framework still runs. Populate `tools/` and the JDK 8 / PostgreSQL / static PHP build assets
+> under `docker/` before building the container image; the build references concrete paths and
+> will fail if they are missing.
+
 ```
 ncode/
 ├─ pi.exe (or pi)        # prebuilt binary
@@ -191,6 +218,37 @@ The pi monorepo lives in `pi/` (MIT, full history); the ncode extension source i
 `node scripts/sync-extension.mjs`. Benchmark radar data sits at the top of
 `scripts/gen-benchmark-radar.mjs`; re-run it to regenerate the SVG.
 
+## Changelog
+
+### 2026-12-14 · Core architecture upgrade
+
+- **Scheduling core**: worker rounds switch from wall-clock time limits to a **tool-call budget**
+  (default 200 calls + 10 wrap-up grace, hard stop at 210); the mechanism injects a wrap-up
+  message when the budget is spent — persist first, then close.
+- **Memory model**: **session resume instead of history injection** — every asset gets a sticky
+  workspace (`ncode-workspaces/run-*/asset-*`) with a persisted session id, resumed across
+  rounds; extra workers on one asset run in separate lanes; durable memory lives in ncode.db +
+  briefs.
+- **Supervision**: a worker lifecycle **event bus with a bounded event log**; `subagent_wait`
+  takes a cursor (`after=<next_cursor>`) to replay events missed between waits, so completions
+  never depend on being watched at the right moment.
+- **Three-layer prompt architecture**: `bin/agent/APPEND_SYSTEM.md` global conventions
+  (knowledge-chain, budget semantics, anti-honeypot OPSEC) + `AGENTS.md` planner discipline +
+  `AGENTS-worker.md` worker discipline; platform contract isolated in `docker/platform_prompt.md`;
+  `prompts/common/methods.md` moved to `prompts/reference/tools.md`.
+- **Runtime backend**: images bundle both pi and Claude worker sidecars; `NCODE_WORKER_BACKEND`
+  switches the default at runtime; `PLATFORM_PROMPT_HEAD` prepends per-round goals/scheduling
+  policy to the platform prompt without repacking.
+- **Three-tier image build**: `ncode-base` (slimmed Kali) → `ncode-data` (knowledge/tools/skills/
+  PostgreSQL bulk layer, rebuilt only when assets change) → app layer (seconds to rebuild;
+  `--no-squash` / `--rebuild-data`).
+- **Tiered knowledge search**: `kb_query` / `ncode-kb` results rank Python scripts → other
+  scripts → docs, each tier honoring the limit.
+- **Data integrity**: briefs written atomically under a file lock; compaction defaults to
+  `autoCompactPercent=85`.
+- **Tooling**: new `web_search` (pi-web-search extension, DeepSeek server-side search).
+- **Gates**: hot-reloaded scope (no restart) with audited scope writes from the WebUI.
+
 ## Security and authorized use
 
 - **For authorized penetration testing only**; scope comes from the project `scope.json`;
@@ -205,7 +263,7 @@ This project stands on a large body of open-source work:
 - **pi** — Mario Zechner (badlogic) and the earendil-works team, MIT License. Full source and
   history in `pi/` (LICENSE retained). Ncode builds on pi as an extension with minor core patches.
 - **Knowledge base sources**: [Awesome-POC](https://github.com/0x727/Awesome-POC), [wy876/POC (wpoc)](https://github.com/wy876/POC), [Vulnerability-Wiki](https://github.com/Threekiii/Vulnerability-Wiki), [nuclei-templates](https://github.com/projectdiscovery/nuclei-templates) [fscan](https://github.com/shadow1ng/fscan), [EHole](https://github.com/EdgeSecurityTeam/EHole), [metasploit-framework](https://github.com/rapid7/metasploit-framework), and a 2026 public PoC collection (GitHub-scanned); dictionaries from [SecLists](https://github.com/danielmiessler/SecLists). Per-entry sources in the knowledge base's `scripts/INDEX.md`. All content remains copyrighted by its original authors; Ncode only integrates a search layer and does not redistribute it with this repository.
-- **Toolset**: [ysoserial](https://github.com/frohoff/ysoserial), [JNDIExploit](https://github.com/BE1ea1/JNDIExploit), [jadx](https://github.com/skylot/jadx), [apktool](https://github.com/iBotPeaches/Apktool), [dex2jar](https://github.com/pxb1988/dex2jar), [Frida](https://github.com/frida/frida), [dnSpyEx](https://github.com/dnSpyEx/dnSpy), [de4dot](https://github.com/0xd4d/de4dot), [ysoserial.net](https://github.com/pwntester/ysoserial.net), [PHPGGC](https://github.com/ambionics/phpggc), [php-closure](https://github.com/eilon-avi/php-closure), [fd](https://github.com/sharkdp/fd), [ripgrep](https://github.com/BurntSushi/ripgrep), [Neo-reGeorg](https://github.com/L-codes/Neo-reGeorg), [OpenJDK 8](https://openjdk.org/projects/jdk8/), [photon](https://github.com/silvia-odwyer/photon). Each follows its original license; Ncode does not redistribute these with the repository.
+- **Toolset**: [ysoserial](https://github.com/frohoff/ysoserial), [JNDIExploit](https://github.com/BE1ea1/JNDIExploit), [jadx](https://github.com/skylot/jadx), [apktool](https://github.com/iBotPeaches/Apktool), [dex2jar](https://github.com/pxb1988/dex2jar), [Frida](https://github.com/frida/frida), [dnSpyEx](https://github.com/dnSpyEx/dnSpy), [de4dot](https://github.com/0xd4d/de4dot), [ysoserial.net](https://github.com/pwntester/ysoserial.net), [PHPGGC](https://github.com/ambionics/phpggc), [php-closure](https://github.com/eilon-avi/php-closure), [fd](https://github.com/sharkdp/fd), [ripgrep](https://github.com/BurntSushi/ripgrep), [Neo-reGeorg](https://github.com/L-codes/Neo-reGeorg), [OpenJDK 8](https://openjdk.org/projects/jdk8/), [photon](https://github.com/silvia-odwyer/photon). Each follows its original license; Ncode does not redistribute these with the repository or its release assets.
 
 ## License
 

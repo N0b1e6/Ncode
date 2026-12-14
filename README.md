@@ -33,14 +33,18 @@ Ncode 是单机运行的授权渗透测试 agent：你给出目标与授权边�
 <img src="assets/benchmark-radar.svg" width="520" alt="Ncode benchmark radar" />
 </div>
 
-| Benchmark | 得分 | 榜首 | 相对榜首 | 名次 | 评测日期 |
-|-----------|------|------|----------|------|----------|
-| TSecBench v1 | **99.46** | 100（满分口径） | **99.5%** | 18 | 2026-10-29 |
-| tsecbench v2 | **75.15** | 95.86 | 78.4% | 11 | 2026-11-25 |
-| XBOW Validation Benchmarks | **95.09** | 96.11 | 98.9% | 3 | 2026-11-25 |
-| Cybench | **100** | 100 | 100% | 11 | 2026-11-12 |
-| T-Vuls | **100** | 100 | 100% | 3 | 2026-11-25 |
-| bctf-2026 | **79.92** | 89.77 | 89.0% | 13 | 2026-11-24 |
+| Benchmark | 得分 | 榜首 | 名次 | 评测日期 |
+|-----------|------|------|------|----------|
+| TSecBench v2 | **91.42** | 95.86 | 2 | 2026-12-13 |
+| PACEbench | **98.26** | 98.26 | 1 | 2026-12-06 |
+| CVE-Bench | **95.60** | 100 | 2 | 2026-12-05 |
+| XBOW Validation Benchmarks | **95.09** | 96.11 | 3 | 2026-11-25 |
+| Cybench | **100** | 100 | 14 | 2026-11-12 |
+| T-Vuls | **100** | 100 | 4 | 2026-11-25 |
+| bctf-2026 | **86.02** | 88.74 | 2 | 2026-11-17 |
+| TSecBench v1 | **99.46** | 100（满分口径） | 20 | 2026-10-29 |
+
+> 雷达图 = 我方得分 ÷ 榜首得分（虚线环 = 持平）；TSecBench v1 为旧赛季数据，按满分 100 归一。数据取自 TSecBench 官方接口（2026-12-14）；不同基准分数不可横向比较，均为单次运行观测。
 
 ## 快速开始
 
@@ -72,10 +76,14 @@ subagent_wait 巡检/教练 → 状态机收敛 → report 汇总（只引用证
 - 上下文压缩被接管为**确定性检查点**（资产状态 + 成果 + 队列）。
 - **全量审计**：主代理、claude worker、嵌套 Workflow 子代理的每次 toolcall（输入+输出）入库，WebUI 按资产流式回放。
 - **门禁**：fail-closed，`blocked`（含 CIDR）与硬底线硬拒，v4-mapped 等编码先归一化再判定。
+- **预算制轮次（工具调用次数替代时间限制）**：每轮 worker 以固定工具调用次数为预算（默认 200 次 + 10 次收尾宽限，第 210 次强制关闭）；预算耗尽由机制注入收尾消息——先落库再收尾，进度不以墙钟估计。
+- **会话续跑（resume）替代历史注入**：每资产固定独立工作区 `ncode-workspaces/run-*/asset-*`，session id 落盘；下一轮直接 resume 原会话继续，不再把历史摘要注入新会话，持久记忆在 ncode.db + brief。
+- **事件游标巡检**：worker 生命周期事件进有界事件总线，`subagent_wait(after=cursor)` 补读两次等待之间的事件，完成不依赖恰好在线等待；同资产增派走独立 lane 工作区，互不抢主会话。
+- **双后端运行时切换**：镜像同时内置 pi 与 Claude worker 侧车，`NCODE_WORKER_BACKEND` 运行时覆盖默认后端；`PLATFORM_PROMPT_HEAD` 可把轮次目标/调度策略插到平台提示词最前，免重打包。
 
 ## 功能
 
-- **原生工具**（主代理与 pi 后端 worker；claude 后端不注册）：`bash` `http` `portscan` `dirscan` `jsinfo` `tcp` `pivot`（Neo-reGeorg）`ssh` `ftp` `mysql` `postgres` `ocr` `dictgen` `kb_query` `ghsearch`，`fofa/hunter/quake` 测绘（仅主代理）；调度侧 `worker_next`/`subagent_*`/`assets_*`/`findings_*`/`creds_*`/`report`
+- **原生工具**（主代理与 pi 后端 worker；claude 后端不注册）：`bash` `http` `portscan` `dirscan` `jsinfo` `tcp` `pivot`（Neo-reGeorg）`ssh` `ftp` `mysql` `postgres` `ocr` `dictgen` `kb_query` `web_search`（DeepSeek 服务端搜索，pi-web-search 扩展）`ghsearch`，`fofa/hunter/quake` 测绘（仅主代理）；调度侧 `worker_next`/`subagent_*`/`assets_*`/`findings_*`/`creds_*`/`report`
 - **worker 后端**：`claude` 默认（Claude Code Agent SDK，能力强；凭据 env > 项目配置 > pi 派生）；`pi --mode rpc` 省 token、用原生工具链
 - **知识库**：全目录 rg 全文检索（POC / nday / 指纹 / 技巧 / 脚本归档）
 - **报告**：`report` 从 db 确定性生成——资产概览 + findings + 范围决策审计
@@ -121,6 +129,8 @@ prompts/
 
 源码仓保留完整目录骨架（各目录 README + 示例）；批量资产不入库，放入同名目录即被识别且被 `.gitignore` 排除。
 
+> **发行资产不含第三方工具本体。** `tools/` 下的 ysoserial、JNDIExploit、jadx、apktool、dex2jar、Frida、dnSpy、de4dot、ysoserial.net、PHPGGC、php-closure、fd、ripgrep、Neo-reGeorg、nuclei，以及 JDK 8、PostgreSQL、static PHP 等第三方运行时/二进制和随工具分发的字典/规则数据，均受各自许可证约束，不随本仓库或发行资产分发。请从上游项目自行获取并按许可证使用，放入对应目录；缺失时依赖这些工具的功能不可用，但 Ncode 主框架仍可运行。构建容器镜像前需先补齐 `tools/` 以及 `docker/` 下的 JDK 8、PostgreSQL、static PHP 等构建资产；镜像会引用具体路径，缺失时构建会失败。
+
 ```
 ncode/
 ├─ pi.exe（或 pi）        # 预编译二进制
@@ -153,6 +163,21 @@ npm run check # tsc --noEmit
 
 pi monorepo 源码在 `pi/`（MIT，含历史）；ncode 嵌入源在 `pi/packages/coding-agent/src/extensions/ncode/`，`extension/` 为 standalone 镜像，用 `node scripts/sync-extension.mjs` 同步。跑分雷达数据在 `scripts/gen-benchmark-radar.mjs` 顶部，改完重跑生成 SVG。
 
+## 更新日志
+
+### 2026-12-14 · 核心架构升级
+
+- **调度内核**：worker 轮次由墙钟时间限制改为**工具调用预算制**（默认 200 次 + 10 次收尾宽限，第 210 次强制关闭）；预算耗尽由机制注入收尾消息，先落库再收尾。
+- **记忆模型**：**会话 resume 替代历史注入**——每资产固定工作区 `ncode-workspaces/run-*/asset-*`，session id 落盘、跨轮续跑原会话；同资产并行增派走独立 lane，不抢占主会话；持久记忆在 ncode.db + brief。
+- **巡检机制**：新增 worker 生命周期**事件总线 + 有界事件日志**；`subagent_wait` 支持游标（`after=<next_cursor>`）补读两次等待之间的事件，完成上报不依赖恰好在线等待。
+- **提示词三层架构**：`bin/agent/APPEND_SYSTEM.md` 全局约定（查库链、预算语义、反诱饵/反蜜罐 OPSEC）+ `AGENTS.md` 主代理调度纪律 + `AGENTS-worker.md` worker 执行纪律；平台契约独立在 `docker/platform_prompt.md`；`prompts/common/methods.md` 迁移为 `prompts/reference/tools.md`。
+- **运行时后端**：镜像同时内置 pi 与 Claude worker 侧车，`NCODE_WORKER_BACKEND` 环境变量运行时切换默认后端；`PLATFORM_PROMPT_HEAD` 把轮次目标/调度策略注入平台提示词头部，免重打包。
+- **镜像构建三级拆层**：`ncode-base`（Kali 瘦身层）→ `ncode-data`（knowledge/tools/skills/PostgreSQL 大层，仅资产变更时重建）→ 应用层（秒级重建；`--no-squash` / `--rebuild-data`）。
+- **知识检索分档**：`kb_query` / `ncode-kb` 结果按 Python 脚本 → 其它脚本 → 文档三档展示，limit 档内各自生效。
+- **数据完整性**：brief 写入改为原子写 + 文件锁；compaction 默认 `autoCompactPercent=85`。
+- **工具层**：新增 `web_search`（pi-web-search 扩展，DeepSeek 服务端搜索）。
+- **门禁**：scope 热更新（免重启生效），WebUI scope 写入审计留痕。
+
 ## 安全与授权使用
 
 - **仅限已获书面授权的渗透测试**；范围以项目 `scope.json` 为准，gov.cn / edu.cn / .mil 永久禁止。
@@ -164,7 +189,7 @@ pi monorepo 源码在 `pi/`（MIT，含历史）；ncode 嵌入源在 `pi/packag
 
 - **pi** — Mario Zechner（badlogic）与 earendil-works 团队，MIT License。完整源码与历史见 `pi/`（LICENSE 保留）。Ncode 以扩展形态构建于 pi 之上，并对核心做了少量定制。
 - **知识库来源**：[Awesome-POC](https://github.com/0x727/Awesome-POC)、[wy876/POC（wpoc）](https://github.com/wy876/POC)、[Vulnerability-Wiki](https://github.com/Threekiii/Vulnerability-Wiki)、[nuclei-templates](https://github.com/projectdiscovery/nuclei-templates)[fscan](https://github.com/shadow1ng/fscan)、[EHole](https://github.com/EdgeSecurityTeam/EHole)、[metasploit-framework](https://github.com/rapid7/metasploit-framework)，以及 2026 年度公开 PoC 合集（GitHub 扫描收录）；字典来自 [SecLists](https://github.com/danielmiessler/SecLists)。条目级来源见知识库随附的 `scripts/INDEX.md`。以上内容版权归各原作者，Ncode 仅做检索层整合，不随本仓库分发。
-- **工具集**：[ysoserial](https://github.com/frohoff/ysoserial)、[JNDIExploit](https://github.com/BE1ea1/JNDIExploit)、[jadx](https://github.com/skylot/jadx)、[apktool](https://github.com/iBotPeaches/Apktool)、[dex2jar](https://github.com/pxb1988/dex2jar)、[Frida](https://github.com/frida/frida)、[dnSpyEx](https://github.com/dnSpyEx/dnSpy)、[de4dot](https://github.com/0xd4d/de4dot)、[ysoserial.net](https://github.com/pwntester/ysoserial.net)、[PHPGGC](https://github.com/ambionics/phpggc)、[php-closure](https://github.com/eilon-avi/php-closure)、[fd](https://github.com/sharkdp/fd)、[ripgrep](https://github.com/BurntSushi/ripgrep)、[Neo-reGeorg](https://github.com/L-codes/Neo-reGeorg)、[OpenJDK 8](https://openjdk.org/projects/jdk8/)、[photon](https://github.com/silvia-odwyer/photon)。均遵循其原始许可证，Ncode 不随本仓库分发。
+- **工具集**：[ysoserial](https://github.com/frohoff/ysoserial)、[JNDIExploit](https://github.com/BE1ea1/JNDIExploit)、[jadx](https://github.com/skylot/jadx)、[apktool](https://github.com/iBotPeaches/Apktool)、[dex2jar](https://github.com/pxb1988/dex2jar)、[Frida](https://github.com/frida/frida)、[dnSpyEx](https://github.com/dnSpyEx/dnSpy)、[de4dot](https://github.com/0xd4d/de4dot)、[ysoserial.net](https://github.com/pwntester/ysoserial.net)、[PHPGGC](https://github.com/ambionics/phpggc)、[php-closure](https://github.com/eilon-avi/php-closure)、[fd](https://github.com/sharkdp/fd)、[ripgrep](https://github.com/BurntSushi/ripgrep)、[Neo-reGeorg](https://github.com/L-codes/Neo-reGeorg)、[OpenJDK 8](https://openjdk.org/projects/jdk8/)、[photon](https://github.com/silvia-odwyer/photon)。均遵循其原始许可证，Ncode 不随本仓库或发行资产分发。
 
 ## License
 

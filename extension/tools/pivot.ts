@@ -20,6 +20,7 @@ import { connect as netConnect, type Socket, createServer as tcpServer } from "n
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Type } from "@sinclair/typebox";
+import { projectDir } from "../config.ts";
 import type { ToolDefinition } from "../pi-types.ts";
 import { clearTunnel, getTunnel, setTunnel } from "./tunnel-state.ts";
 
@@ -76,7 +77,7 @@ const NEOREG_LANGS = ["php", "jsp", "jspx", "aspx", "ashx"] as const;
 
 /** neoreg 资源解析：cwd 与 dirname(execPath) 双根下的 ncode-tunnel/neoreg/（含 neoreg.py + templates/） */
 function resolveNeoregDir(): string | undefined {
-	for (const root of [process.cwd(), dirname(process.execPath)]) {
+	for (const root of [projectDir(), dirname(process.execPath)]) {
 		for (const rel of ["ncode-tunnel/neoreg", "neoreg"]) {
 			const p = join(root, rel, "neoreg.py");
 			if (existsSync(p)) return dirname(p);

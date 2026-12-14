@@ -65,6 +65,12 @@ export function makeAssetTools(deps: AssetsDeps): ToolDefinition[] {
 						description: Type.Optional(Type.String({ description: "资产描述：目标上下文、标识与已知信息" })),
 						note: Type.Optional(Type.String({ description: "调度备注" })),
 						tags: Type.Optional(Type.String({ description: "标签，逗号分隔" })),
+						difficulty: Type.Optional(
+							Type.String({ description: "平台难度（easy/medium/hard…）；hard 首轮强制 max 调度" }),
+						),
+						flag_count: Type.Optional(
+							Type.Number({ description: "平台成果数；>1 为多 flag 题，首轮强制 max 调度" }),
+						),
 					}),
 				),
 				run_id: RUN_ID,
@@ -140,8 +146,9 @@ export function makeAssetTools(deps: AssetsDeps): ToolDefinition[] {
 				const lines = rows.slice(0, 100).map((a) => {
 					const t = taskByAsset.get(Number(a.id));
 					const assign = t ? ` worker=${t.worker_id}:${t.state}` : " 未分配";
+					const meta = `${a.difficulty ? ` D=${a.difficulty}` : ""}${a.flag_count ? ` F=${a.flag_count}` : ""}`;
 					const desc = a.description ? ` ${String(a.description).replace(/\s+/g, " ").trim().slice(0, 180)}` : "";
-					return `#${a.id} ${a.asset_key ?? `#${a.id}`} [${a.status}] P${a.priority}${assign}${desc}`;
+					return `#${a.id} ${a.asset_key ?? `#${a.id}`} [${a.status}] P${a.priority}${meta}${assign}${desc}`;
 				});
 				return {
 					content: [{ type: "text", text: `共 ${rows.length} 条\n${lines.join("\n")}` }],

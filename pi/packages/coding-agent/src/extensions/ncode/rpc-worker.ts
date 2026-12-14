@@ -12,8 +12,10 @@ export interface RpcWorkerOptions {
 	command: string;
 	commandArgs?: string[];
 	cwd: string;
-	/** 思考强度：经 --thinking 下发；缺省 medium（subagent_dispatch.thinking 动态指定） */
+	/** 思考档位（medium/max）：经 --thinking 下发；缺省 max */
 	thinking?: string;
+	/** 跨轮会话 resume：沿用同 id 的会话文件，缺省新建 */
+	sessionId?: string;
 	extraEnv?: Record<string, string>;
 	onEvent: (event: Record<string, unknown>) => void;
 	onExit: (code: number | null, signal: NodeJS.Signals | null) => void;
@@ -55,13 +57,14 @@ export class RpcWorker {
 
 	async start(timeoutMs = 20_000): Promise<void> {
 		if (this.proc) throw new Error(`worker ${this.id} 已启动`);
-		// 思考强度动态下发：主 agent 走 settings（high），worker 缺省 medium、可按资产难度用 max
+		// 思考档位动态下发：worker 缺省 max、可显式降 medium；--session-id 跨轮续用同一会话
 		const args = [
 			...(this.options.commandArgs ?? []),
 			"--mode",
 			"rpc",
 			"--thinking",
 			this.options.thinking ?? "medium",
+			...(this.options.sessionId ? ["--session-id", this.options.sessionId] : []),
 		];
 		const proc = spawn(this.options.command, args, {
 			cwd: this.options.cwd,
