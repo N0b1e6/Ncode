@@ -27,6 +27,6 @@ python3 "$(dirname "$0")/dictgen.py" --mode files --keywords "服务名,组件�
 ## 何时用
 
 - **口令爆破**：拿到人名/公司名/域名线索时，本 skill 是第 0 档；其后按 `/app/tools/dict/` 下 rockyou → 10k → 100k 逐档升级，不要跳档。
-- **API/路径枚举**：指纹出产品名/业务词、**或平铺字典/内网服务爆破已发现的目录名**（如爆出某目录后以该目录名为关键词枚举子路径），先用 `--mode paths` 生成针对性组合字典——**必须评估多段组合**（`产品/功能`、`功能/产品` 形态），平铺字典探不到二级路径；生成后再升到 `knowledge/api-wordlist/` 平铺字典（镜像未随附系统字典层）。
+- **API/路径枚举**：指纹出产品名/业务词、**或平铺字典/内网服务爆破已发现的目录名**（如爆出某目录后以该目录名为关键词枚举子路径），先用 `--mode paths` 生成针对性组合字典——**必须评估多段组合**（`产品/功能`、`功能/产品` 形态），平铺字典探不到二级路径；生成后再升到 `/app/tools/dict/web/` 平铺字典（优先 `seclists-common.txt` → `dirsearch-dicc.txt`，避免用 `head -n` 截断字母序字典）。
 - **文件名爆破**（拿到文件读取原语如 pg_read_file/LFI/目录列举时）：以指纹出的服务/组件名为关键词用 `--mode files` 生成凭据类文件名组合（`服务_credentials.conf` 等形态），配合发现的目录按序尝试。
-- 字典一律用本地（本 skill 生成 + `/app/tools/dict/` + `/app/knowledge/api-wordlist/`），禁止联网下载。
+- 字典一律用本地（本 skill 生成 + `/app/tools/dict/` + `/app/tools/dict/web/`），禁止联网下载。

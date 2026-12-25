@@ -12,7 +12,8 @@ import { RpcWorker } from "../rpc-worker.ts";
 import type { ScopeConfigLike } from "../scope.ts";
 import type { Store, WorkerTaskWithAsset } from "../store.ts";
 import { resolveToolBudget, toolWrapUpMessage, type ToolBudget } from "../tool-budget.ts";
-import { ensureWorkerWorkspace, writeWorkerSession } from "../workspace.ts";
+import { clearWorkerSession, ensureWorkerWorkspace, writeWorkerSession } from "../workspace.ts";
+import { appendBriefText, BRIEF_DIR } from "./brief.ts";
 import { clockLine } from "./clock.ts";
 import { claimLines } from "./worker-tasks.ts";
 import {
@@ -542,6 +543,7 @@ async function startProcess(rec: WorkerRecord, task: WorkerTaskWithAsset, deps: 
 			model: deps.config.workers?.claude?.model,
 			thinking: rec.thinking,
 			budget: rec.budget,
+			offloadBytes: deps.config.workers?.offload_bytes,
 			env: {
 				...workerEnv,
 				...(deps.config.apis?.github ? { NCODE_GITHUB_TOKEN: deps.config.apis.github } : {}),
@@ -821,6 +823,12 @@ export function makeSubagentTools(deps: SubagentDeps): ToolDefinition[] {
 					};
 				}
 				const { task, asset } = claimed;
+				const pivotHint =
+					Number(task.round ?? 1) >= 2
+						? `换面核查（第 ${task.round} 轮）：先查 findings_query(asset_id:${task.asset_id}) 与 brief_read(asset_id:${task.asset_id})；` +
+							`若上一轮无实质进展，须在 subagent_dispatch 前先调用 worker_pivot(asset_id:${task.asset_id}, exhausted_paths:"<上轮已试无果路径与现象>") 清空旧会话并记录禁重路径，以全新会话启动本轮；` +
+							`若上一轮有明确实质进展，则直接 subagent_dispatch 续接原会话。\n`
+						: "";
 				return {
 					content: [
 						{
@@ -829,6 +837,7 @@ export function makeSubagentTools(deps: SubagentDeps): ToolDefinition[] {
 								`已领取 task#${task.id} asset#${task.asset_id} ${targetOf(task)}，dispatch_id=${dispatchId}` +
 								`（run#${task.run_id}，第 ${task.round} 次领取）。\n` +
 								`${claimLines(task, workerBackend(deps), resolveToolBudget(deps.config)).join("\n")}\n` +
+								pivotHint +
 								`下一步：准备该资产的目标入口与实时地址，生成任务单；然后用 subagent_dispatch(dispatch_id:"${dispatchId}", order:"<任务单>") 启动 worker。` +
 								`启动失败或无名额：worker_release(dispatch_id:"${dispatchId}") 退回待领。\n` +
 								`资产信息：${JSON.stringify({ asset_key: task.asset_key, description: task.description, note: task.note, status: task.asset_status })}`,
@@ -1013,6 +1022,83 @@ export function makeSubagentTools(deps: SubagentDeps): ToolDefinition[] {
 					],
 					details: released,
 					structuredContent: released,
+				};
+			},
+		},
+		{
+			name: "worker_pivot",
+			label: "重置资产会话换面",
+			description:
+				"当上一轮 worker 结束（task_round_done/task_failed）后评估无实质进展或原地打转时调用：" +
+				"清理该资产主工作区的会话续接标识（保留工作区已有文件与脚本），并把已试无果事实追加到 ncode-briefs/asset-<id>.md，" +
+				"使下一轮 subagent_dispatch 自动启动全新会话换面。" +
+				"该资产仍有已启动运行中的 worker 进程时拒绝执行（已 worker_next 领取但尚未 subagent_dispatch 时允许执行）。",
+			promptSnippet: "worker_pivot: 清理无实质进展资产的旧会话并向 brief 记录已试无果事实，下轮自动全新会话换面",
+			parameters: Type.Object({
+				asset_id: Type.Number({ description: "目标资产 id" }),
+				exhausted_paths: Type.String({
+					description: "上一轮已试过但无实质进展的入口/手法事实摘要（纯客观事实，禁止写资产地址与下一步解题指导）",
+				}),
+			}),
+			async execute(_id, params) {
+				const assetId = Number(params.asset_id);
+				if (!Number.isInteger(assetId) || assetId <= 0) {
+					return { content: [{ type: "text", text: "asset_id 无效" }], details: {}, isError: true };
+				}
+				const exhausted = String(params.exhausted_paths ?? "").trim();
+				if (!exhausted) {
+					return {
+						content: [{ type: "text", text: "exhausted_paths 为空；须写明上一轮已试无果的客观入口或手法事实。" }],
+						details: {},
+						isError: true,
+					};
+				}
+				const asset = deps.store.getAssetsByIds([assetId])[0];
+				if (!asset) {
+					return {
+						content: [{ type: "text", text: `asset#${assetId} 不存在。` }],
+						details: {},
+						isError: true,
+					};
+				}
+				for (const rec of workers.values()) {
+					if (!rec.rpc?.alive && rec.state !== "starting") continue;
+					const boundAssetId = rec.current?.assetId ?? deps.store.getRunningWorkerTask(rec.id)?.asset_id;
+					if (boundAssetId === assetId) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `asset#${assetId} 仍有运行中的 worker ${rec.id}；请等本轮结束或先 subagent_kill 再执行换面重置。`,
+								},
+							],
+							details: {},
+							isError: true,
+						};
+					}
+				}
+				const runId = Number(asset.run_id);
+				const reset = clearWorkerSession(deps.store.projectDir, runId, assetId);
+				const stamp = new Date().toTimeString().slice(0, 5);
+				const note = [
+					`**[main ${stamp} · 会话重置/换面]**`,
+					"- 上一会话未取得实质新突破，已清理旧会话上下文（工作区已有文件保留）。",
+					`- 已试无果事实：${exhausted}`,
+					"- 接续约束：开工先读本 brief 已验证事实与工作区现有产物，禁止重复上述已试无果路径，换新入口或新手法推进。",
+				].join("\n");
+				appendBriefText(deps.store.projectDir, assetId, note);
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								`已对 asset#${assetId} ${String(asset.asset_key ?? `#${assetId}`)} 执行换面重置：` +
+								`${reset.cleared ? "已清理旧会话标识" : "工作区无旧会话标识（下轮本就全新会话）"}，` +
+								`并已追加换面记录至 ${BRIEF_DIR}/asset-${assetId}.md。下一轮 subagent_dispatch 将启动全新会话。`,
+						},
+					],
+					details: { asset_id: assetId, run_id: runId, session_cleared: reset.cleared, brief: `${BRIEF_DIR}/asset-${assetId}.md` },
+					structuredContent: { asset_id: assetId, run_id: runId, session_cleared: reset.cleared, brief: `${BRIEF_DIR}/asset-${assetId}.md` },
 				};
 			},
 		},

@@ -4,9 +4,9 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Type } from "typebox";
-import type { NcodeConfig } from "../config.ts";
+import { type NcodeConfig, projectDir } from "../config.ts";
 import { resolveKnowledgeDirs } from "../knowledge.ts";
 import type { ToolDefinition } from "../pi-types.ts";
 import { proxiedFetch } from "./socks5.ts";
@@ -78,17 +78,34 @@ async function pool<T, R>(items: T[], size: number, fn: (item: T) => Promise<R>)
 	return results;
 }
 
+/** 默认 Web 路径字典优先级（高命中轻量字典优先，避免按字母序选中 2.2MB 老字典） */
+const PREFERRED_WEB_DICTS = [
+	"seclists-common.txt",
+	"dirsearch-dicc.txt",
+	"url.txt",
+	"DirBuster-2007_directory-list-2.3-small.txt",
+];
+
 function resolveDictFile(deps: DirscanDeps, explicit?: string): string | undefined {
 	if (explicit && existsSync(explicit)) return explicit;
-	// URL 路径字典在知识库 api-wordlist/ 子目录；显式配置 dict_dir 优先
-	const dirs = deps.config.dict_dir ? [deps.config.dict_dir] : resolveKnowledgeDirs("api-wordlist", deps.config);
+	// 路径字典归口 tools/dict/web/（不放 knowledge/ 内以免污染 kb 检索）；显式 dict_dir 优先，兼容旧 api-wordlist
+	const dirs = deps.config.dict_dir
+		? [deps.config.dict_dir]
+		: [
+				join(projectDir(), "tools", "dict", "web"),
+				join(dirname(process.execPath), "tools", "dict", "web"),
+				...resolveKnowledgeDirs("api-wordlist", deps.config),
+			];
 	for (const dir of dirs) {
 		if (!existsSync(dir)) continue;
 		if (statSync(dir).isDirectory()) {
-			// 取目录下第一个非黑名单 .txt 字典（按名字排序保证确定性）
-			const first = readdirSync(dir)
-				.filter((f) => f.endsWith(".txt") && !f.includes("blacklist"))
-				.sort()[0];
+			const files = readdirSync(dir).filter(
+				(f) => f.endsWith(".txt") && !f.includes("blacklist") && f !== "user-agents.txt",
+			);
+			for (const pref of PREFERRED_WEB_DICTS) {
+				if (files.includes(pref)) return join(dir, pref);
+			}
+			const first = files.sort()[0];
 			if (first) return join(dir, first);
 		} else {
 			return dir; // 直接指向文件

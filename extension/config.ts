@@ -19,7 +19,7 @@ export interface NcodeConfig {
 	prompt_profile?: string;
 	/** 提示词根目录（含 <profile>/main.md、worker.md、AGENTS.md）；缺省按 cwd/prompts、exe 旁 prompts 查找 */
 	prompt_dir?: string;
-	/** 每轮工具调用预算：calls 次后注入收尾，grace 次后强关；缺省 200/10 */
+	/** 每轮工具调用预算：calls 次后注入收尾，grace 次后强关；缺省 300/10 */
 	tool_budget?: ToolBudgetConfig;
 	workers?: {
 		/** worker 后端：claude（默认，Claude Code Agent SDK）或 pi（pi --mode rpc） */
@@ -27,6 +27,8 @@ export interface NcodeConfig {
 		command?: string;
 		/** 传给 workers.command 的额外参数（自定义包装脚本用） */
 		args?: string[];
+		/** worker 工具输出落盘阈值（字符数）：超限全文写入工作区 .ncode-offload/，上下文只留头尾预览；0=关闭；缺省 16384 */
+		offload_bytes?: number;
 		claude?: {
 			/** claude 可执行文件路径；缺省按 SDK 平台包 → exe 旁 claude/ → PATH 顺序解析 */
 			executable?: string;

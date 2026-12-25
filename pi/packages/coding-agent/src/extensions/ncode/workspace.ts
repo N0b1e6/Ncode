@@ -5,7 +5,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkerTaskWithAsset } from "./store.ts";
 
@@ -34,6 +34,23 @@ export function readWorkerSession(dir: string, expectedBackend?: string): string
 export function writeWorkerSession(dir: string, id: string, backend?: string): void {
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(join(dir, SESSION_FILE), `${id}\n${backend ?? ""}\n`, "utf8");
+}
+
+/** 清理主工作区会话续接标识（保留工作区文件）：下轮 subagent_dispatch 起全新会话换面 */
+export function clearWorkerSession(
+	projectDir: string,
+	runId: number,
+	assetId: number,
+): { dir: string; cleared: boolean } {
+	const dir = join(projectDir, WORKSPACE_ROOT, `run-${runId}`, `asset-${assetId}`);
+	const file = join(dir, SESSION_FILE);
+	if (!existsSync(file)) return { dir, cleared: false };
+	try {
+		unlinkSync(file);
+		return { dir, cleared: true };
+	} catch {
+		return { dir, cleared: false };
+	}
 }
 
 function linkProjectDir(projectDir: string, dir: string, name: string): void {

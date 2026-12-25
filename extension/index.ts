@@ -13,6 +13,7 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolResultEvent } 
 import { getNcodePrompts } from "./prompt.ts";
 import { liveScope } from "./scope.ts";
 import { Store, type WorkerTaskWithAsset } from "./store.ts";
+import { offloadToolText, resolveOffloadBytes } from "./tool-offload.ts";
 import { type AssetsDeps, makeAssetTools } from "./tools/assets.ts";
 import { makeBriefTools } from "./tools/brief.ts";
 import { clockLine, nowHHMM } from "./tools/clock.ts";
@@ -71,6 +72,7 @@ export function ncodeFactory(pi: ExtensionAPI): void {
 		process.env.LC_ALL ??= "C.UTF-8";
 	}
 	const config = loadConfig();
+	const offloadBytes = resolveOffloadBytes(config.workers?.offload_bytes);
 	// scope 实时读取：gate/http/recon 每次判定都拿最新 scope.json（mtime 缓存解析，损坏回退 last-good）。
 	// 主代理、worker、嵌套子代理共用该语义——文件一改（WebUI/手工编辑），下一次判定立即生效。
 	const scope = liveScope(projectDir());
@@ -392,6 +394,16 @@ export function ncodeFactory(pi: ExtensionAPI): void {
 		const first = event.content?.[0];
 		if (!first || first.type !== "text") return undefined;
 		let text = first.text;
+		if (workerMode) {
+			// worker 超长输出落盘：上下文只留头尾预览 + 路径指针（全文用 grep/sed/Read 按路径取回）
+			const offload = offloadToolText(text, {
+				dir: process.cwd(),
+				limit: offloadBytes,
+				tool: event.toolName,
+				id: event.toolCallId,
+			});
+			if (offload) text = offload.text;
+		}
 		if (text.length > MAX_RESULT_CHARS) {
 			const half = Math.floor(MAX_RESULT_CHARS / 2);
 			text = `${text.slice(0, half)}\n...[ncode 截断，共 ${text.length} 字符]...\n${text.slice(-half)}`;

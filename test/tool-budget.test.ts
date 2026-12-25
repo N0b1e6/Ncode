@@ -163,8 +163,8 @@ test("工具预算：20 收尾、22 强关，下一轮同工作区同 session re
 	}
 });
 
-test("工具预算配置：默认 200/10，自定义 20/2，grace=0 直接硬关", () => {
-	assert.deepEqual(resolveToolBudget(), { calls: 200, grace: 10, hardLimit: 210 });
+test("工具预算配置：默认 300/10，自定义 20/2，grace=0 直接硬关", () => {
+	assert.deepEqual(resolveToolBudget(), { calls: 300, grace: 10, hardLimit: 310 });
 	assert.deepEqual(resolveToolBudget({ tool_budget: { calls: 20, grace: 2 } }), {
 		calls: 20,
 		grace: 2,

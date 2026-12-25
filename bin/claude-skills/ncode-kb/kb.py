@@ -21,6 +21,29 @@ OTHER_SCRIPT_SUFFIX_RE = re.compile(
     r"\.(java|sh|bash|zsh|pl|rb|go|js|mjs|cjs|ts|php|ps1|sql|ya?ml|jsonl|json)$", re.I
 )
 TIER_TITLES = ("【第一梯队·Python 脚本】", "【第二梯队·其它脚本】", "【第三梯队·文档/数据】")
+SKIP_DIRS = {".git", ".svn", "node_modules", ".github", ".review-bot", "api-wordlist", "url", "dict", "__pycache__"}
+SKIP_NAMES = {
+    "code_of_conduct.md",
+    "contributing.md",
+    "license",
+    "license.md",
+    ".yamllint",
+    ".pre-commit-config.yml",
+    ".nuclei-ignore",
+    ".gitignore",
+    ".gitattributes",
+    "templates-stats.json",
+    "templates-stats.md",
+    "templates-checksum.txt",
+}
+SUMMARY_NAMES = {"readme.md", "index.md"}
+
+
+def path_excluded(p):
+    parts = p.lower().replace("\\", "/").split("/")
+    if any(seg in SKIP_DIRS for seg in parts[:-1]):
+        return True
+    return parts[-1] in SKIP_NAMES
 
 
 def tokens_of(keyword):
@@ -60,32 +83,46 @@ def resolve_rg():
     return shutil.which("rg")
 
 
-def _run(args):
+def _run(args, timeout=None):
+    if timeout is None:
+        try:
+            timeout = max(5, int(os.environ.get("NCODE_KB_TIMEOUT", "60")))
+        except ValueError:
+            timeout = 60
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=30, errors="replace")
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, errors="replace")
+        return r.returncode, r.stdout or ""
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        return -1, out or ""
     except Exception:
-        return None
-    return r
+        return None, ""
 
 
 def rg_files(dirs, tokens):
     bin = resolve_rg()
     if bin:
         args = [bin, "-l", "-i", "-F", "--no-messages", "--no-ignore"]
+        for d in (".github", ".review-bot", "api-wordlist", "url", "dict", "__pycache__"):
+            args += ["-g", "!%s" % d]
         for t in tokens:
             args += ["-e", t]
         args += ["--"] + dirs
-        r = _run(args)
-        if r is not None and r.returncode in (0, 1):
-            return [l.strip() for l in (r.stdout or "").splitlines() if l.strip()]
-    args = ["grep", "-rilI", "-F", "--exclude-dir=.git", "--exclude-dir=.svn", "--exclude-dir=node_modules"]
+        rc, out = _run(args)
+        if rc in (0, 1) or (rc == -1 and out):
+            return [l.strip() for l in out.splitlines() if l.strip() and not path_excluded(l.strip())]
+    args = ["grep", "-rilI", "-F"]
+    for d in sorted(SKIP_DIRS):
+        args += ["--exclude-dir=%s" % d]
     for t in tokens:
         args += ["-e", t]
     args += ["--"] + dirs
-    r = _run(args)
-    if r is None or r.returncode not in (0, 1):
+    rc, out = _run(args)
+    if rc not in (0, 1) and not (rc == -1 and out):
         return []
-    return [l.strip() for l in (r.stdout or "").splitlines() if l.strip()]
+    return [l.strip() for l in out.splitlines() if l.strip() and not path_excluded(l.strip())]
 
 
 def tier_of(path):
@@ -108,14 +145,20 @@ def score_line(text, name, tokens):
             total += n
             if first < 0:
                 first = lower.find(t)
-    name_hit = any(t in name for t in tokens)
-    if first < 0 and not name_hit:
+    name_base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name_hit_count = sum(1 for t in tokens if t in name_base)
+    if first < 0 and name_hit_count == 0:
         return 0, ""
     if first >= 0:
         title = re.sub(r"\s+", " ", text[max(0, first - 100) : first + 220]).strip()
     else:
-        title = os.path.basename(name)
-    return distinct * 100 + min(total, 60) + (5 if name_hit else 0), title
+        title = name_base
+    score = distinct * 100 + min(total, 60) + min(name_hit_count * 25, 50)
+    if len(tokens) >= 2 and distinct == len(tokens):
+        score += 150
+    if name_base in SUMMARY_NAMES:
+        score = max(1, int(score * 0.2))
+    return score, title
 
 
 def score_file(path, tokens):

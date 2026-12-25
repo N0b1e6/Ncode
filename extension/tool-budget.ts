@@ -3,7 +3,7 @@
  * 预算与思考档位（medium/max）无关；下一轮在同一工作区 resume 会话。
  */
 
-export const TOOL_CALL_BUDGET = 200;
+export const TOOL_CALL_BUDGET = 300;
 export const TOOL_CALL_GRACE = 10;
 export const TOOL_CALL_HARD_LIMIT = TOOL_CALL_BUDGET + TOOL_CALL_GRACE;
 

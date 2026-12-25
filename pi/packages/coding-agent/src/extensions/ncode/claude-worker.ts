@@ -22,6 +22,7 @@ import crossSpawn from "cross-spawn";
 import { type NcodeConfig, projectDir, resolveAgentDir } from "./config.ts";
 import { getNcodePrompts } from "./prompt.ts";
 import type { WorkerTaskWithAsset } from "./store.ts";
+import { offloadToolText, resolveOffloadBytes } from "./tool-offload.ts";
 import { type ToolBudget, resolveToolBudget, toolWrapUpMessage } from "./tool-budget.ts";
 
 type SdkModule = typeof import("@anthropic-ai/claude-agent-sdk/core");
@@ -38,6 +39,8 @@ export interface ClaudeWorkerOptions {
 	thinking?: string;
 	/** 工具调用预算；缺省 200/10 */
 	budget?: ToolBudget;
+	/** 工具输出落盘阈值（字符数）；缺省 16384，0=关闭 */
+	offloadBytes?: number;
 	/** 跨轮会话 resume：上轮 init 落盘的 session_id */
 	resume?: string;
 	/** 会话建立后回传 session_id（首轮落盘，下一轮 resume） */
@@ -251,11 +254,15 @@ export class ClaudeWorker {
 	private resolveExit: (() => void) | undefined;
 	private toolCalls = new Map<string, { name: string; input: unknown }>();
 	private toolCallCount = 0;
+	private readonly offloadLimit: number;
+	/** 被改写成预览的 tool_use_id → 全文：流式 tool_result 可能只剩预览，留痕要记全文 */
+	private readonly offloadedText = new Map<string, string>();
 
 	constructor(options: ClaudeWorkerOptions) {
 		this.id = options.id;
 		this.options = options;
 		this.budget = options.budget ?? resolveToolBudget();
+		this.offloadLimit = resolveOffloadBytes(options.offloadBytes);
 		this.spawnPromise = new Promise<void>((resolveSpawn, rejectSpawn) => {
 			this.resolveSpawn = resolveSpawn;
 			this.rejectSpawn = rejectSpawn;
@@ -299,12 +306,13 @@ export class ClaudeWorker {
 					hooks: {
 						PreToolUse: [{ hooks: [(input) => this.hookDecision(input)] }],
 						// Workflow 嵌套子代理不进父流，靠 post hook 收割（带 agent_id）；父级调用 agent_id 为空走流式路径，勿双写
-						PostToolUse: [{ hooks: [(input) => this.nestedAudit(input, false)] }],
-						PostToolUseFailure: [{ hooks: [(input) => this.nestedAudit(input, true)] }],
+						PostToolUse: [{ hooks: [(input) => this.postToolUse(input, false)] }],
+						PostToolUseFailure: [{ hooks: [(input) => this.postToolUse(input, true)] }],
 					},
 					effort: EFFORT[this.options.thinking ?? "medium"] ?? "medium",
 					// 独立编排模式：复杂任务可动态编排多步工作流（Workflow 工具）
-					settings: { ultracode: true, skipWebFetchPreflight: true },
+					// autoCompactWindow=850k 对齐 pi 侧 autoCompactPercent=85 @ 1M 窗口；autoCompactWindow 只认 settings 层（Options 层那个仅 subagent 生效）
+					settings: { ultracode: true, skipWebFetchPreflight: true, autoCompactWindow: 850_000 },
 					abortController: this.abortController,
 					spawnClaudeCodeProcess: (opts) => this.spawn(opts),
 				},
@@ -406,8 +414,8 @@ export class ClaudeWorker {
 		};
 	}
 
-	/** 嵌套子代理调用留痕：post hook 仅在 agent_id 非空时转发（父级由 handleMessage 流式路径记录） */
-	private async nestedAudit(input: HookInput, isError: boolean): Promise<SyncHookJSONOutput> {
+	/** PostToolUse 钩子：嵌套子代理留痕（父级由 handleMessage 流式路径记录，勿双写）+ 超长输出落盘改写 */
+	private async postToolUse(input: HookInput, isError: boolean): Promise<SyncHookJSONOutput> {
 		const ev = input as {
 			agent_id?: string | null;
 			tool_name?: string;
@@ -416,15 +424,45 @@ export class ClaudeWorker {
 			error?: unknown;
 			tool_use_id?: string;
 		};
-		if (!ev.agent_id) return {};
-		this.options.onToolResult?.({
-			toolCallId: ev.tool_use_id ?? `nested-${Date.now()}`,
-			tool: ev.tool_name ?? "?",
-			input: ev.tool_input ?? null,
-			isError,
-			content: isError ? (ev.error ?? ev.tool_response ?? null) : (ev.tool_response ?? null),
+		if (ev.agent_id) {
+			this.options.onToolResult?.({
+				toolCallId: ev.tool_use_id ?? `nested-${Date.now()}`,
+				tool: ev.tool_name ?? "?",
+				input: ev.tool_input ?? null,
+				isError,
+				content: isError ? (ev.error ?? ev.tool_response ?? null) : (ev.tool_response ?? null),
+			});
+		}
+		// updatedToolOutput 仅 PostToolUse 有效（失败事件没有该字段），失败输出通常也短
+		if (isError) return {};
+		// CLI 大输出自带持久化：stdout 被截到 30000 字符并附 persistedOutputPath（全文文件），改写必须同 shape 且去掉 persisted 字段
+		const response = ev.tool_response;
+		if (!response || typeof response !== "object") return {};
+		const r = response as { stdout?: unknown; stderr?: unknown; persistedOutputPath?: unknown; isImage?: unknown };
+		if (typeof r.stdout !== "string" || r.isImage === true) return {};
+		let full = r.stdout;
+		if (typeof r.persistedOutputPath === "string" && r.persistedOutputPath) {
+			try {
+				full = readFileSync(r.persistedOutputPath, "utf8");
+			} catch {
+				/* 全文文件读不到时退回已截断的 stdout */
+			}
+		}
+		const stderr = typeof r.stderr === "string" ? r.stderr.trim() : "";
+		if (stderr) full = `${full}\n${stderr}`;
+		const offload = offloadToolText(full, {
+			dir: this.options.cwd,
+			limit: this.offloadLimit,
+			tool: ev.tool_name,
+			id: ev.tool_use_id,
 		});
-		return {};
+		if (!offload) return {};
+		// 改写后流式 tool_result 可能只剩预览：存全文供父级留痕
+		if (!ev.agent_id && ev.tool_use_id) this.offloadedText.set(ev.tool_use_id, full);
+		const updated: Record<string, unknown> = { ...r, stdout: offload.text, stderr: "" };
+		delete updated.persistedOutputPath;
+		delete updated.persistedOutputSize;
+		return { hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: updated } };
 	}
 
 	private spawn(opts: SpawnOptions): SpawnedProcess {
@@ -516,6 +554,8 @@ export class ClaudeWorker {
 				const call = this.toolCalls.get(block.tool_use_id);
 				this.toolCalls.delete(block.tool_use_id);
 				const tool = call?.name ?? "tool";
+				const fullText = this.offloadedText.get(block.tool_use_id);
+				this.offloadedText.delete(block.tool_use_id);
 				this.options.onEvent({
 					type: "tool_execution_end",
 					toolName: tool,
@@ -528,7 +568,7 @@ export class ClaudeWorker {
 						tool,
 						input: call?.input ?? null,
 						isError: Boolean(block.is_error),
-						content: sanitizeToolContent(block.content),
+						content: fullText !== undefined ? [{ type: "text", text: fullText }] : sanitizeToolContent(block.content),
 					});
 				} catch {
 					/* 留痕失败不阻塞 worker */

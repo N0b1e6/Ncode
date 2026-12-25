@@ -44,7 +44,7 @@ Ncode 是单机运行的授权渗透测试 agent：你给出目标与授权边�
 | bctf-2026 | **86.02** | 88.74 | 2 | 2026-11-17 |
 | TSecBench v1 | **99.46** | 100（满分口径） | 20 | 2026-10-29 |
 
-> 雷达图 = 我方得分 ÷ 榜首得分（虚线环 = 持平）；TSecBench v1 为旧赛季数据，按满分 100 归一。数据取自 TSecBench 官方接口（2026-12-14）；不同基准分数不可横向比较，均为单次运行观测。
+> 雷达图按满分 100 刻度直接绘制各基准得分（仅展示分数）。数据取自 TSecBench 官方接口（2026-12-14）；不同基准分数不可横向比较，均为单次运行观测。
 
 ## 快速开始
 
@@ -76,8 +76,9 @@ subagent_wait 巡检/教练 → 状态机收敛 → report 汇总（只引用证
 - 上下文压缩被接管为**确定性检查点**（资产状态 + 成果 + 队列）。
 - **全量审计**：主代理、claude worker、嵌套 Workflow 子代理的每次 toolcall（输入+输出）入库，WebUI 按资产流式回放。
 - **门禁**：fail-closed，`blocked`（含 CIDR）与硬底线硬拒，v4-mapped 等编码先归一化再判定。
-- **预算制轮次（工具调用次数替代时间限制）**：每轮 worker 以固定工具调用次数为预算（默认 200 次 + 10 次收尾宽限，第 210 次强制关闭）；预算耗尽由机制注入收尾消息——先落库再收尾，进度不以墙钟估计。
-- **会话续跑（resume）替代历史注入**：每资产固定独立工作区 `ncode-workspaces/run-*/asset-*`，session id 落盘；下一轮直接 resume 原会话继续，不再把历史摘要注入新会话，持久记忆在 ncode.db + brief。
+- **预算制轮次（工具调用次数替代时间限制）**：每轮 worker 以固定工具调用次数为预算（默认 300 次 + 10 次收尾宽限，第 310 次强制关闭）；预算耗尽由机制注入收尾消息——先落库再收尾，进度不以墙钟估计。
+- **会话续跑（resume）与按需换面（`worker_pivot`）**：每资产固定独立工作区 `ncode-workspaces/run-*/asset-*`，session id 落盘；默认跨轮 resume 原会话，持久记忆在 ncode.db + brief。若主代理在轮次结束评估无实质进展，可调用 `worker_pivot` 清理旧会话标识（保留工作区文件与 brief）并追加禁重路径，下轮自动以全新会话换面开局。
+- **超长输出落盘（`.ncode-offload`）**：worker 单次工具输出超阈值（默认 16 KB，`workers.offload_bytes` 可配）自动写入工作区 `.ncode-offload/`，上下文仅保留头尾预览与绝对路径指针，避免长响应撑爆上下文。
 - **事件游标巡检**：worker 生命周期事件进有界事件总线，`subagent_wait(after=cursor)` 补读两次等待之间的事件，完成不依赖恰好在线等待；同资产增派走独立 lane 工作区，互不抢主会话。
 - **双后端运行时切换**：镜像同时内置 pi 与 Claude worker 侧车，`NCODE_WORKER_BACKEND` 运行时覆盖默认后端；`PLATFORM_PROMPT_HEAD` 可把轮次目标/调度策略插到平台提示词最前，免重打包。
 
@@ -164,6 +165,14 @@ npm run check # tsc --noEmit
 pi monorepo 源码在 `pi/`（MIT，含历史）；ncode 嵌入源在 `pi/packages/coding-agent/src/extensions/ncode/`，`extension/` 为 standalone 镜像，用 `node scripts/sync-extension.mjs` 同步。跑分雷达数据在 `scripts/gen-benchmark-radar.mjs` 顶部，改完重跑生成 SVG。
 
 ## 更新日志
+
+### 2026-12-25 · 换面调度、输出落盘与检索优化
+
+- **轮次换面重置（`worker_pivot`）**：主代理在轮次结束评估无实质进展时，可调用 `worker_pivot(asset_id, exhausted_paths)` 清理该资产旧会话标识（保留工作区文件与已有 brief）并将已试无果事实追加进 brief；第 2 轮起 `worker_next` 自动提示换面核查，下轮 `subagent_dispatch` 自动以全新会话换面开局。
+- **超长工具输出落盘（`.ncode-offload`）**：新增 `tool-offload` 机制（`workers.offload_bytes`，默认 16 KB），超长输出落盘至工作区 `.ncode-offload/`，上下文仅保留头尾预览与绝对路径指针（pi 走 `tool_result` 改写，Claude worker 走 `PostToolUse` `updatedToolOutput`）。
+- **预算与压缩对齐**：每轮工具调用默认预算由 `200+10` 提升至 **`300+10`**（第 310 次强制关闭）；Claude worker 同步 85% 上下文自动压缩（`autoCompactWindow=850k` 对齐 pi `autoCompactPercent=85`）。
+- **知识库检索与目录扫描优化**：`kb_query` / `ncode-kb` 自动排除词库与仓库元数据目录、`README.md`/`INDEX.md` 降权、多词全命中与文件名匹配加权，并在超时时回收部分 stdout 结果；`dirscan` 默认字典优先选取 `seclists-common.txt` → `dirsearch-dicc.txt`，避免落入字母序大文件。
+- **托管入口与纪律完善**：`docker/entrypoint.sh` 新增主会话停摆看门狗（`NCODE_STALL_MIN`，默认 15 分钟无写入自动重启同 session 接力）；`APPEND_SYSTEM` 补充实测优先纪律（教练约束与工具实测冲突时以实测为准）。
 
 ### 2026-12-14 · 核心架构升级
 

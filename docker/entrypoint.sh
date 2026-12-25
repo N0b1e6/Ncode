@@ -110,6 +110,46 @@ vpn_ok() {
 }
 echo "[entrypoint] VPN 预检把关地址：$PRECHECK"
 
+# 停摆看门狗：pi 存活但主会话文件长期无写入（如上游 LLM 重试耗尽后事件循环卡死不退出）时强杀，
+# 让外层接力循环以同 session-id 重启续跑。正常节奏下最长的静默是单次 LLM 请求 + subagent_wait 轮询
+# （每 <=60s 必有 tool_result 落盘），阈值默认 15 分钟不会误杀；NCODE_STALL_MIN 可调，<=0 关闭。
+STALL_MIN="${NCODE_STALL_MIN:-15}"
+main_session_file() {
+    ls -t "$APP/sessions/"*"tsec-main"*.jsonl 2>/dev/null | head -1
+}
+stall_watchdog() {
+    case "$STALL_MIN" in
+        ''|*[!0-9]*)
+            echo "[entrypoint] 停摆看门狗：NCODE_STALL_MIN='$STALL_MIN' 非法，停摆兜底关闭"
+            return 0
+            ;;
+    esac
+    [ "$STALL_MIN" -le 0 ] && return 0
+    while :; do
+        sleep 60
+        [ -f "$APP/DONE" ] && return 0
+        pid=$(pgrep -f '^\./pi --mode json' | head -1)
+        [ -z "$pid" ] && continue
+        f=$(main_session_file)
+        [ -z "$f" ] && continue
+        age=$(( $(date +%s) - $(stat -c %Y "$f") ))
+        if [ "$age" -ge $((STALL_MIN * 60)) ]; then
+            echo "[entrypoint] 停摆看门狗：主会话 ${age}s 无写入（阈值 ${STALL_MIN}m），SIGTERM pi(pid=$pid) 走接力重启"
+            kill -TERM "$pid" 2>/dev/null
+            n=0
+            while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 5 ]; do
+                sleep 1
+                n=$((n + 1))
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                echo "[entrypoint] 停摆看门狗：SIGTERM 未退出，SIGKILL"
+                kill -9 "$pid" 2>/dev/null
+            fi
+            return 0
+        fi
+    done
+}
+
 cd "$APP"
 i=0
 while :; do
@@ -122,7 +162,10 @@ while :; do
         continue
     fi
     t0=$(date +%s)
+    stall_watchdog &
+    WD=$!
     ./pi --mode json --session-id tsec-main -p "$PROMPT" 2>&1 | python3 -u /app/logfilter.py || true
+    kill "$WD" 2>/dev/null
     [ -f "$APP/DONE" ] && break
     el=$(( $(date +%s) - t0 ))
     if [ "$el" -lt 30 ]; then

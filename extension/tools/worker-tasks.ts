@@ -42,7 +42,7 @@ function fmtShanghai(ms: number): string {
 	return `${g("year")}-${g("month")}-${g("day")} ${g("hour")}:${g("minute")}:${g("second")}`;
 }
 
-/** 领取信息行：每轮工具调用预算按项目配置解析（缺省 200 次 + 10 次额度），第 2 次起换面 */
+/** 领取信息行：每轮工具调用预算按项目配置解析（缺省 300 次 + 10 次额度），第 2 次起换面 */
 export function claimLines(
 	task: WorkerTaskWithAsset,
 	backend: "pi" | "claude" = "pi",

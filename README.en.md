@@ -56,9 +56,8 @@ compiled into a single binary; knowledge base, scope gate, audit trail and local
 | bctf-2026 | **86.02** | 88.74 | 2 | 2026-11-17 |
 | TSecBench v1 | **99.46** | 100 (full score) | 20 | 2026-10-29 |
 
-> The radar plots score ÷ leaderboard top (dashed ring = parity); TSecBench v1 is an older-season
-> run, normalized against 100. Data from official TSecBench APIs (2026-12-14); scores are not
-> comparable across benchmarks and are single-run observations.
+> The radar plots raw benchmark scores on a 0–100 scale (scores only). Data from official TSecBench
+> APIs (2026-12-14); scores are not comparable across benchmarks and are single-run observations.
 
 ## Quick start
 
@@ -91,12 +90,17 @@ subagent_wait review/coach → state machine converges → report (evidence only
 - **Gates**: fail-closed; `blocked` (incl. CIDRs) and hard lines denied outright; v4-mapped and
   similar encodings normalized before matching.
 - **Budget-based rounds (tool-call count instead of time limits)**: each worker round is bounded
-  by a fixed tool-call budget (default 200 calls + 10 wrap-up grace, hard stop at 210); when the
+  by a fixed tool-call budget (default 300 calls + 10 wrap-up grace, hard stop at 310); when the
   budget is spent the mechanism injects a wrap-up message — persist first, then close — never
   wall-clock guessing.
-- **Session resume instead of history injection**: every asset gets a sticky workspace
-  (`ncode-workspaces/run-*/asset-*`) with a persisted session id; the next round resumes the same
-  session instead of re-injecting history digests; durable memory lives in ncode.db + briefs.
+- **Session resume with on-demand pivot (`worker_pivot`)**: every asset gets a sticky workspace
+  (`ncode-workspaces/run-*/asset-*`) with a persisted session id; rounds resume the same session by
+  default while durable memory lives in ncode.db + briefs. If the planner sees no substantive
+  progress at round end, `worker_pivot` clears the session id (preserving workspace files and
+  briefs) and logs exhausted paths so the next round starts fresh on a new angle.
+- **Large tool-output offloading (`.ncode-offload`)**: outputs exceeding `workers.offload_bytes`
+  (default 16 KB) are persisted under `.ncode-offload/` in the worker workspace, leaving only a
+  head/tail preview and file pointer in context.
 - **Event-cursor supervision**: worker lifecycle events flow through a bounded event bus;
   `subagent_wait(after=cursor)` replays events missed between waits, so completions never depend
   on being watched at the right moment; extra workers on one asset run in separate lane
@@ -219,6 +223,28 @@ The pi monorepo lives in `pi/` (MIT, full history); the ncode extension source i
 `scripts/gen-benchmark-radar.mjs`; re-run it to regenerate the SVG.
 
 ## Changelog
+
+### 2026-12-25 · Session pivot, output offloading & search fixes
+
+- **Round-end session pivot (`worker_pivot`)**: when the planner finds no substantive progress at
+  round end, `worker_pivot(asset_id, exhausted_paths)` clears the asset's session id (preserving
+  workspace artifacts and existing briefs) and appends exhausted paths to the brief; from round 2
+  onward `worker_next` prompts a pivot check so the next `subagent_dispatch` starts a fresh session.
+- **Large tool-output offloading (`.ncode-offload`)**: added `tool-offload` (`workers.offload_bytes`,
+  default 16 KB) to spill oversized outputs into `.ncode-offload/` and keep only head/tail previews
+  plus path pointers in context (via `tool_result` rewrite in pi and `PostToolUse`
+  `updatedToolOutput` in Claude workers).
+- **Budget & compaction alignment**: raised default per-round tool budget from `200+10` to
+  **`300+10`** (hard stop at 310); aligned Claude worker auto-compaction to 85%
+  (`autoCompactWindow=850k`, matching pi `autoCompactPercent=85`).
+- **Knowledge search & dirscan fixes**: `kb_query` / `ncode-kb` now exclude wordlist and repo
+  metadata directories, demote overview `README.md`/`INDEX.md`, boost multi-token and filename
+  matches, and recover partial stdout on timeout; `dirscan` prioritizes `seclists-common.txt` →
+  `dirsearch-dicc.txt` over large alphabetical wordlists.
+- **Entrypoint watchdog & discipline**: `docker/entrypoint.sh` adds a main-session stall watchdog
+  (`NCODE_STALL_MIN`, default 15 min) that restarts and resumes the same session on hangs;
+  `APPEND_SYSTEM` adds test-first discipline (verified tool output takes precedence over conflicting
+  coach constraints).
 
 ### 2026-12-14 · Core architecture upgrade
 

@@ -25,7 +25,7 @@ test("report：从 db 生成 markdown 报告", async () => {
 		store.audit("http", "9.9.9.9", "deny", "范围外且无人值守");
 
 		const [report] = [makeReportTool({ store, currentRunId: () => runId })];
-		const res = await report.execute("t1", { out: join(dir, "report.md") }, undefined, undefined, {} as ExtensionContext);
+		const res = await report.execute("t1", {}, undefined, undefined, {} as ExtensionContext);
 		const sc = res.structuredContent as { path: string; findings: number };
 		assert.equal(res.isError, undefined);
 		assert.equal(sc.findings, 1);

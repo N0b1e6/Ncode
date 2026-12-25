@@ -160,6 +160,7 @@ test("ClaudeWorker：消息映射、round_done 落库、门禁拒绝、stop 收�
 	);
 	assert.equal(queriedOptions.effort, "medium", "缺省思考强度 medium");
 	assert.equal(queriedOptions.settings?.ultracode, true, "独立编排模式必须开启");
+	assert.equal(queriedOptions.settings?.autoCompactWindow, 850_000, "85% 上下文自动压缩（对齐 pi autoCompactPercent=85 @ 1M）");
 	assert.ok(
 		queriedOptions.systemPrompt.includes(getNcodePrompts().agentsWorker),
 		"AGENTS-worker 必须回到 Claude systemPrompt",

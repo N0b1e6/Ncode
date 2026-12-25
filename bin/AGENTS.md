@@ -27,6 +27,7 @@
 ## 4. 记账与状态
 
 - 资产状态机：discovered→queued→in_progress→breached/exhausted/failed/superseded，`assets_update` 维护；worker 以最后一条回复收尾，主代理收到 task_round_done 后按平台进度更新。
+- 轮次换面评估：收到 `task_round_done`（或需续派的 `task_failed`）后，对照 `findings_query` 与 `brief_read` 评估本轮是否取得实质进展（新凭证、新原语、新确认漏洞点）；无实质进展或原地打转时，调用 `worker_pivot(asset_id, exhausted_paths)` 清理该资产旧会话并把已试无果事实追加进 brief（禁写资产地址与解题指导），使下一轮以全新会话换面开局；有实质进展则保留原会话接续。
 - 领取字段 `round`/`started_at` 由机制自动写入，只读不写；预算数字以任务单注入为准（机制语义见 APPEND_SYSTEM §4）。
 - 成果由 worker 直接提交，主代理只按平台进度对账、把提交结果写回 brief；凭证走 creds_add，不代提交。
 - 多成果资产：全部成果确认后才写 breached；部分成果让位收尾回队，不提前写终态。

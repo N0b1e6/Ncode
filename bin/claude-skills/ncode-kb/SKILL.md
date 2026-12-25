@@ -5,7 +5,7 @@ description: 查询本地渗透知识库（POC/nday/exploit 仓库/技巧），�
 
 # ncode-kb 知识库检索
 
-脚本：`<本 skill 目录>/kb.py`，扫 `/app/knowledge` 全库（poc/nday/vuldb/md-docs/api-wordlist/cyberspace/tips/scripts 及根级文件），rg 优先（sidecar 或 PATH）、grep 回退，命中词多的排前；结果按 Python 脚本、其它脚本、文档/数据三档展示，每档最多 limit 条。
+脚本：`<本 skill 目录>/kb.py`，扫 `/app/knowledge` 全库（poc/poc-xray/nday/vuldb/md-docs/cyberspace/fingerprint/tips/scripts；自动排除字典与仓库元数据，概览 README 降权），rg 优先（sidecar 或 PATH）、grep 回退，多词全命中与文件名匹配优先；结果按 Python 脚本、其它脚本、文档/数据三档展示，每档最多 limit 条。
 
 ## 用法
 

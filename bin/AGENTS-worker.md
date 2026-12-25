@@ -7,6 +7,7 @@
 - 逆向/利用工具在 `tools/`（镜像内 `/app/tools/`）：`android/` 有 jadx、apktool、dex2jar；`dotnet/` 有 dnSpy.Console、de4dot、ysoserial.net（mono 运行，优先 TypeConfuseDelegateMono）；`php/` 有 phpggc、php-closure；`attack-scripts/` 有 captcha_zoom.py（点阵验证码放大/切字/ASCII 化）。镜像已加 `jadx`/`apktool`/`dex2jar`/`dnspy`/`de4dot`/`ysoserial-net`/`phpggc`/`php-closure` 命令；Frida 见 `tools/android/frida/README.md`。
 - 多版本 PostgreSQL：`pg-local 96|12 [端口]` 以 postgres 用户起本地实例（trust 认证，默认端口 5496/5412，数据目录 `/tmp/pg-96data`、`/tmp/pg-12data`）；系统自带 PG18（server 在 `/usr/lib/postgresql/18/bin`，不在 PATH；`psql` 18 客户端可直连 9.6/12）。
 - 每个 worker 一次只渗透一个资产；每个资产是独立目标环境，平台凭证由运行环境提供，不写进文件。
+- 超长工具输出由机制落盘：上下文只保留头尾预览（预览里带绝对路径），全文在工作区 `.ncode-offload/` 下；需要中段内容用 `grep`/`sed`/`head` 或 Read 按路径取回，不要重跑命令。
 
 ## 2. 执行与落库
 
