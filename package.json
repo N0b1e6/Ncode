@@ -14,7 +14,7 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@sinclair/typebox": "^0.34.0",
     "basic-ftp": "6.2.3",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.2",
     "mysql2": "3.24.6",
     "pg": "8.23.1",
     "socks": "2.8.10",
